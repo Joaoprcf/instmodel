@@ -19,6 +19,20 @@ def backend():
     from instmodel.sequence import torch as st
 
 
+def test_cross_attention_pool_respects_priors_and_missing_peers():
+    layer = st.CrossAttentionPool(2, 3, 4)
+    q = torch.zeros(1, 2, 2)
+    k = torch.zeros(1, 3, 3)
+    values = torch.tensor([[[1.], [4.], [100.]]])
+    allowed = torch.tensor([[[True, True, False], [False, False, False]]])
+    bias = torch.tensor([[[0., np.log(2.), 0.]]], dtype=q.dtype)
+    query, pooled = layer(q, k, values, bias=bias, allowed=allowed)
+    assert query.shape == (1, 2, 4)
+    torch.testing.assert_close(pooled, torch.tensor([[[3.], [0.]]]))
+    pooled.sum().backward()
+    assert all(torch.isfinite(p.grad).all() for p in layer.parameters())
+
+
 def config_of(name):
     return sequence.TransformerConfig(**CONFIGS[name])
 
@@ -26,6 +40,30 @@ def config_of(name):
 def logits_of(model, tokens):
     with torch.no_grad():
         return model(torch.as_tensor(tokens).long()).numpy()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_dense_features_and_full_score_archive(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    cfg = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1)
+    model = st.Transformer(cfg, members=2, bf16=False).to(device)
+    tokens = torch.arange(12, device=device).reshape(2, 2, 3) % cfg.vocab_size
+    features = torch.nn.functional.one_hot(tokens, cfg.vocab_size).float().requires_grad_()
+    output = model.forward_features(features)
+    torch.testing.assert_close(output, model(tokens))
+    output.square().mean().backward()
+    assert torch.isfinite(features.grad).all() and features.grad.abs().sum() > 0
+    archive = st.FullScoreArchive()
+    assert archive.consider(model, 0.25, 0)
+    with torch.no_grad():
+        model.readout_bias.add_(1.0)
+    assert not archive.consider(model, float("nan"), 1)
+    assert not archive.consider(model, 0.25, 2)
+    assert not archive.consider(model, 0.5, 3)
+    archive.restore(model)
+    torch.testing.assert_close(model.forward_features(features), output)
+    assert archive.consider(model, 0.2, 4) and archive.step == 4
 
 
 @pytest.mark.parametrize("name", CONFIGS)

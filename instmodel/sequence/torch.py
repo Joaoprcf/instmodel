@@ -7,6 +7,7 @@ replayed; on CPU it runs eagerly.
 """
 
 import math
+from copy import deepcopy
 
 import numpy as np
 import torch
@@ -83,6 +84,27 @@ class Transformer(nn.Module):
         with torch.autocast("cuda", torch.bfloat16, enabled=tokens.is_cuda and self.bf16):
             return self._layers(x.reshape(k, b * t, -1), k, b, t)
 
+    def forward_features(self, features):
+        """Project continuous features through each member's embedding table and causal stack.
+
+        Input and output shapes are [members, batch, time, vocab_size]. Input values
+        may be signed. One-hot features reproduce token lookup on a model without
+        segment features. The output is suitable for a regression objective.
+        """
+        c = self.config
+        if c.features is not None:
+            raise ValueError("dense features require a model without token segment features")
+        if features.ndim != 4 or features.shape[0] != self.members or features.shape[-1] != c.vocab_size:
+            raise ValueError("expected features[members, batch, time, vocab_size]")
+        if not features.is_floating_point():
+            raise ValueError("dense features must be floating point")
+        k, b, t, channels = features.shape
+        if not 1 <= t <= c.max_positions:
+            raise ValueError("feature sequence length outside configured positions")
+        x = torch.bmm(features.to(self.embedding.dtype).reshape(k, b * t, channels), self.embedding)
+        with torch.autocast("cuda", torch.bfloat16, enabled=features.is_cuda and self.bf16):
+            return self._layers(x, k, b, t)
+
     def _layers(self, x, k, b, t):
         c = self.config
         source = x
@@ -133,6 +155,55 @@ class Transformer(nn.Module):
         for p, q in zip(single.parameters(), self.parameters()):
             p.copy_(q[member:member + 1])
         return single
+
+
+class CrossAttentionPool(nn.Module):
+    """Single-head pooling for continuous queries, keys and values with optional score priors.
+
+    Inputs have shape [batch, items, channels]. The bias and boolean allowed mask
+    broadcast to [batch, queries, keys]. Rows with no allowed keys return zero context.
+    """
+
+    def __init__(self, query_features, key_features, width):
+        super().__init__()
+        self.query = nn.Linear(query_features, width)
+        self.key = nn.Linear(key_features, width)
+
+    def forward(self, queries, keys, values, bias=None, allowed=None):
+        q, k = self.query(queries).tanh(), self.key(keys).tanh()
+        logits = (q @ k.transpose(-1, -2)) / math.sqrt(q.shape[-1])
+        if bias is not None:
+            logits = logits + bias
+        if allowed is not None:
+            logits = logits.masked_fill(~allowed, torch.finfo(logits.dtype).min)
+        weight = logits.softmax(-1)
+        if allowed is not None:
+            weight = weight.masked_fill(~allowed, 0)
+        return q, weight @ values
+
+
+class FullScoreArchive:
+    """Keep the strictly lowest finite full-set score and its model state for inference."""
+
+    def __init__(self):
+        self.score, self.step, self.state = math.inf, None, None
+
+    def consider(self, model, score, step):
+        """Call after scoring the same complete dataset. An exact tie retains the earlier state."""
+        score = float(score)
+        if not math.isfinite(score) or score >= self.score:
+            return False
+        state = model.state_dict()
+        for key, value in state.items():
+            state[key] = value.detach().to("cpu", copy=True) if isinstance(value, torch.Tensor) else deepcopy(value)
+        self.state, self.score, self.step = state, score, step
+        return True
+
+    def restore(self, model):
+        if self.state is None:
+            raise ValueError("archive has no finite checkpoint")
+        model.load_state_dict(self.state)
+        return model
 
 
 def batch_targets(tokens, groups):
