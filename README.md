@@ -31,6 +31,21 @@ exported = model.create_instruction_model()  # JSON-serialisable dict
 print(instruction_model_inference(exported, np.random.rand(3, 4))[-1])
 ```
 
+Both backends support `Embedding`, `LayerNorm` and named outputs. For example,
+`ModelGraph(x, {"policy": policy, "value": value})` concatenates the heads in
+insertion order. Use `instmodel.instruction_model.output_slice(exported, output, "value")`
+to retrieve one head. Exports include the input width (`feature_size`). Optional
+feature names can describe vectors, so `["age", "position[3]"]` describes four columns.
+
+Use `instmodel.save_bundle(path, {"encoder": exported}, metadata={"version": 1})`
+to store named instruction models together. Read one back with
+`instmodel.load_bundle(path)["models"]["encoder"]`.
+
+PyTorch graph training defaults to eager execution. Pass `compile=True` to
+`model.compile()` to opt into `torch.compile`. Graph state dictionaries now use
+stable layer names. Older checkpoints with process-specific keys need a key
+mapping before loading. This change does not affect instruction JSON.
+
 ## Sequence models
 
 `instmodel.sequence` trains small causal transformers and exports them as an instruction model
@@ -40,7 +55,7 @@ so any runtime can decode token by token (NumPy here, or `SequenceModel` in the 
 ```python
 import numpy as np
 from instmodel import sequence
-from instmodel.sequence import torch as backend  # same API in instmodel.sequence.tf
+from instmodel.sequence import torch as backend
 
 config = sequence.TransformerConfig(vocab_size=16, width=16, heads=4, kv_heads=2)
 model = backend.Transformer(config, members=2)   # two copies trained in one batch
@@ -57,19 +72,36 @@ session = sequence.SequenceSession(exported)     # keeps the key/value cache bet
 print(session.step([3]).argmax(-1))              # -> [4]
 ```
 
+For TensorFlow, import `tf as backend` from `instmodel.sequence` and use
+`rows = dict(tokens=tokens, groups=np.zeros((4096, 12), dtype=np.int64))`.
+
 `TransformerConfig` also covers grouped-query attention, looped (weight-shared) passes and
 `SegmentFeatures`; `sequence_loss` takes per-position groups, allowed-token masks and soft targets.
 `add_validation_sequences` stores reference logits in the file for other runtimes to replay.
 
-### Continuous inputs and validation in PyTorch
+### Continuous inputs and validation in PyTorch and TensorFlow
 
 For continuous sequences, use a configuration without token segment features.
 Call `model.forward_features(x)` with floating-point input shaped
 `[members, batch, time, vocab_size]`. Each feature weights one row of the embedding
 table. Values can be signed, and one-hot inputs reproduce token lookup. By default,
 the output has the same shape as the input. You can train with a regression loss on
-CPU or CUDA. The JSON export example above expects discrete token IDs. For continuous
-inference, save the configuration and PyTorch state dict.
+CPU or CUDA. Set `tied=False` and `output_size` to choose a different output width.
+
+To run a trained member on continuous inputs with NumPy, export its input projection.
+
+```python
+exported = sequence.export_step_model(config, model.member_parameters(0), continuous_input=True)
+features = np.zeros((2, 12, config.vocab_size), dtype=np.float32)
+outputs = sequence.SequenceSession(exported, sequences=2).run_features(features)
+sequence.add_validation_feature_sequences(exported, features)
+sequence.validate_sequence_model(exported)
+```
+
+Set `attention_window` in the configuration to limit each attention layer to recent
+positions. Pass `rolling=True` to the exporter to stream beyond `max_positions`
+with a circular cache. Check that external runtimes support these extensions before
+using them, especially windowed attention, which older runtimes may ignore.
 
 `backend.CrossAttentionPool` pools peer values using attention scores.
 Pass `bias` to adjust the scores and a boolean `allowed` mask to exclude peers.
