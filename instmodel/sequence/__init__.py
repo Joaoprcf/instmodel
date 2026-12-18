@@ -15,6 +15,7 @@ from ._spec import (  # noqa: F401
 )
 from .reference import (  # noqa: F401
     SequenceSession,
+    add_validation_feature_sequences,
     add_validation_sequences,
     new_state,
     validate_sequence_model,

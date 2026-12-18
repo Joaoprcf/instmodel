@@ -66,20 +66,40 @@ class TransformerConfig:
     features: SegmentFeatures | None = None
     max_positions: int = 192
     epsilon: float = 1e-5
+    output_size: int | None = None
+    attention_window: int | None = None
 
     def __post_init__(self):
         if isinstance(self.features, dict):
             object.__setattr__(self, "features", SegmentFeatures(**self.features))
         object.__setattr__(self, "ff_width", self.ff_width or self.width)
         object.__setattr__(self, "kv_heads", self.kv_heads or self.heads)
-        if self.vocab_size < 2 or self.width < 1 or self.layers < 1 or self.loops < 1:
-            raise ValueError("vocab_size, width, layers and loops must be positive")
+        for name in ("vocab_size", "width", "heads", "kv_heads", "layers", "loops", "ff_width", "max_positions",
+                     "output_size", "attention_window"):
+            size = getattr(self, name)
+            if size is None and name in ("output_size", "attention_window"):
+                continue
+            if isinstance(size, np.integer):
+                size = int(size)
+                object.__setattr__(self, name, size)
+            if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+                raise ValueError(f"{name} must be a positive integer")
         if self.width % self.heads or self.heads % self.kv_heads:
             raise ValueError("width must divide into heads, and heads into kv_heads")
-        if self.lora < 0 or self.max_positions < 1 or self.ff_width < 1:
-            raise ValueError("lora, max_positions and ff_width must be valid sizes")
-        if self.features is not None and max(self.features.members + self.features.openers) >= self.vocab_size:
+        if self.lora < 0:
+            raise ValueError("lora must be nonnegative")
+        if self.features is not None and any(
+            not 0 <= t < self.vocab_size for t in self.features.members + self.features.openers
+        ):
             raise ValueError("segment feature tokens must be vocabulary ids")
+        if self.output_size is not None and self.tied:
+            raise ValueError("output_size requires tied=False")
+        if self.attention_window is not None and self.attention_window > self.max_positions:
+            raise ValueError("attention_window cannot exceed max_positions")
+
+    @property
+    def readout_size(self):
+        return self.vocab_size if self.output_size is None else self.output_size
 
     @property
     def head_dim(self):
@@ -122,9 +142,10 @@ def parameter_shapes(config):
         shapes[prefix + "down"] = (c.ff_width, d)
         shapes[prefix + "down_bias"] = (d,)
     shapes["norm"] = (2, d)
+    out_size = c.readout_size
     if not c.tied:
-        shapes["readout"] = (d, c.vocab_size)
-    shapes["readout_bias"] = (c.vocab_size,)
+        shapes["readout"] = (d, out_size)
+    shapes["readout_bias"] = (out_size,)
     return shapes
 
 
@@ -219,17 +240,33 @@ class _Program:
         return self._entries[key]
 
 
-def export_step_model(config, parameters, vocabulary=None, metadata=None):
-    """Format-v2 instruction model that processes one token of one member.
+def export_step_model(
+    config,
+    parameters,
+    vocabulary=None,
+    metadata=None,
+    continuous_input=False,
+    output_names=None,
+    rolling=False,
+):
+    """Format-v2 instruction model that processes one step of one member.
 
-    Buffer 0 holds the token id and the last buffer the next-token logits.
-    Looped passes are unrolled; their instructions reference the same weight
-    entries, and every attention instruction owns one key/value cache slot.
+    Buffer 0 holds a token id (or a continuous feature vector when ``continuous_input=True``)
+    and the last buffer holds the readout vector. Looped passes are unrolled with shared
+    weights, and each attention instruction owns one key/value cache slot.
     """
     check_parameters(config, parameters)
     c, p, d = config, parameters, config.width
+    if not isinstance(rolling, bool):
+        raise ValueError("rolling must be a boolean")
+    if not isinstance(continuous_input, bool):
+        raise ValueError("continuous_input must be a boolean")
+    if continuous_input:
+        if c.features is not None:
+            raise ValueError("continuous_input requires a model without token segment features")
+        if vocabulary is not None:
+            raise ValueError("continuous_input models do not use vocabulary; pass output_names instead")
     program = _Program()
-    token = program.buffer(1)
 
     def linear(name, source, size, bias=None, activation=None, key=None):
         index = program.weights(key or name, np.asarray(p[name]).T, None if bias is None else p[bias])
@@ -247,17 +284,24 @@ def export_step_model(config, parameters, vocabulary=None, metadata=None):
     def add(*sources):
         return program.emit(type="ADD_ELEMENTWISE_BUFFERS", input=list(sources), output=program.buffer(d))
 
-    # The token table doubles as the tied readout matrix, whose bias is the readout bias.
-    table = program.weights("embedding", p["embedding"], p["readout_bias"] if c.tied else None)
-    embedded = [program.emit(type="EMBEDDING", input=token, output=program.buffer(d), weights=table)]
-    if c.features is not None:
-        scanned = program.emit(type="SEGMENT_FEATURES", input=token, output=program.buffer(2),
-                               members=list(c.features.members), openers=list(c.features.openers),
-                               rows=c.features.rows, scanner=0)
-        for column, name in enumerate(("ordinal", "index")):
-            embedded.append(program.emit(type="EMBEDDING", input=scanned, internal_input_index=column,
-                                         output=program.buffer(d), weights=program.weights(name, p[name])))
-    source = add(*embedded) if len(embedded) > 1 else embedded[0]
+    if continuous_input:
+        features_buf = program.buffer(c.vocab_size)
+        proj = program.weights("input_projection", np.asarray(p["embedding"]).T)
+        source = program.emit(type="DOT", input=features_buf, output=program.buffer(d), weights=proj)
+        table = None
+    else:
+        token = program.buffer(1)
+        # The token table doubles as the tied readout matrix, whose bias is the readout bias.
+        table = program.weights("embedding", p["embedding"], p["readout_bias"] if c.tied else None)
+        embedded = [program.emit(type="EMBEDDING", input=token, output=program.buffer(d), weights=table)]
+        if c.features is not None:
+            scanned = program.emit(type="SEGMENT_FEATURES", input=token, output=program.buffer(2),
+                                   members=list(c.features.members), openers=list(c.features.openers),
+                                   rows=c.features.rows, scanner=0)
+            for column, name in enumerate(("ordinal", "index")):
+                embedded.append(program.emit(type="EMBEDDING", input=scanned, internal_input_index=column,
+                                             output=program.buffer(d), weights=program.weights(name, p[name])))
+        source = add(*embedded) if len(embedded) > 1 else embedded[0]
 
     x, slots = source, []
     for step in range(c.loops):
@@ -280,8 +324,11 @@ def export_step_model(config, parameters, vocabulary=None, metadata=None):
                                      weights=program.weights(f"{prefix}lora_b.{step}", p[prefix + "lora_b"][step].T))
                 qkv = program.emit(type="ADD_ELEMENTWISE_BUFFERS", input=[qkv, delta],
                                    output=program.buffer(c.qkv_size))
-            attended = program.emit(type="CAUSAL_ATTENTION", input=qkv, output=program.buffer(d),
-                                    heads=c.heads, kv_heads=c.kv_heads, slot=len(slots))
+            attn_instr = dict(type="CAUSAL_ATTENTION", input=qkv, output=program.buffer(d),
+                              heads=c.heads, kv_heads=c.kv_heads, slot=len(slots))
+            if c.attention_window is not None:
+                attn_instr["window"] = c.attention_window
+            attended = program.emit(**attn_instr)
             slots.append(dict(heads=c.heads, kv_heads=c.kv_heads, head_dim=c.head_dim))
             x = add(x, linear(prefix + "out", attended, d, prefix + "out_bias"))
             hidden = norm(f"{prefix}norm2.{row}", p[prefix + "norm2"][row], x)
@@ -289,17 +336,47 @@ def export_step_model(config, parameters, vocabulary=None, metadata=None):
             x = add(x, linear(prefix + "down", raised, d, prefix + "down_bias"))
     final = norm("norm", p["norm"], x)
     if c.tied:
-        program.emit(type="DOT", input=final, output=program.buffer(c.vocab_size), weights=table)
+        readout_slot = program.weights("embedding", p["embedding"], p["readout_bias"]) if continuous_input else table
+        program.emit(type="DOT", input=final, output=program.buffer(c.vocab_size), weights=readout_slot)
     else:
-        linear("readout", final, c.vocab_size, "readout_bias")
+        linear("readout", final, c.readout_size, "readout_bias")
 
     model = program.model
     model["format_version"] = FORMAT_VERSION
-    model["features"] = ["token"]
-    model["sequence"] = dict(
-        vocabulary=list(vocabulary) if vocabulary is not None else [str(i) for i in range(c.vocab_size)],
-        max_positions=c.max_positions, kv_slots=slots, scanners=int(c.features is not None),
-        config=c.to_dict(), metadata=dict(metadata or {}))
-    if len(model["sequence"]["vocabulary"]) != c.vocab_size:
-        raise ValueError("vocabulary length differs from vocab_size")
+    if continuous_input:
+        model["feature_size"] = c.vocab_size
+        seq = dict(
+            input_size=c.vocab_size,
+            max_positions=c.max_positions,
+            kv_slots=slots,
+            scanners=0,
+            config=c.to_dict(),
+            metadata=dict(metadata or {}),
+        )
+    else:
+        vocab = list(vocabulary) if vocabulary is not None else [str(i) for i in range(c.vocab_size)]
+        if len(vocab) != c.vocab_size:
+            raise ValueError("vocabulary length differs from vocab_size")
+        model["features"] = ["token"]
+        model["feature_size"] = 1
+        seq = dict(
+            vocabulary=vocab,
+            max_positions=c.max_positions,
+            kv_slots=slots,
+            scanners=int(c.features is not None),
+            config=c.to_dict(),
+            metadata=dict(metadata or {}),
+        )
+    if output_names is not None:
+        names = list(output_names)
+        if isinstance(output_names, str) or not all(isinstance(name, str) for name in names):
+            raise ValueError("output_names must be a sequence of strings")
+        if len(names) != c.readout_size:
+            raise ValueError("output_names length differs from output size")
+        seq["output_names"] = names
+    elif c.output_size is not None and not continuous_input:
+        seq["output_names"] = [str(i) for i in range(c.output_size)]
+    if rolling:
+        seq["rolling"] = True
+    model["sequence"] = seq
     return model

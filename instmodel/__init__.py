@@ -4,6 +4,7 @@
 import importlib
 
 from . import instruction_model, training_utils  # noqa: F401
+from .bundle import BUNDLE_FORMAT, load_bundle, save_bundle  # noqa: F401
 
 
 def __getattr__(name):

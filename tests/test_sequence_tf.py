@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from instmodel import sequence
-from test_sequence import CONFIGS, randomized, tokens_for
+from test_sequence import CONFIGS, check_rolling_features, check_rolling_generation, randomized, tokens_for
 
 tf = st = None
 
@@ -267,3 +267,98 @@ def test_schedule_endpoints():
     assert st.schedule(0.03, 1.0) == pytest.approx(1.0)
     assert st.schedule(1, 1.0) == pytest.approx(0.02)
     assert st.schedule(0.5, 2.0, warmup=0.0, floor=0.0) == pytest.approx(1.0)
+
+
+def test_continuous_input_output_size_and_window_parity_tf():
+    rng = np.random.default_rng(51)
+    cfg = sequence.TransformerConfig(
+        vocab_size=11,
+        width=8,
+        heads=2,
+        kv_heads=1,
+        layers=2,
+        tied=False,
+        output_size=5,
+        max_positions=24,
+        attention_window=4,
+    )
+    params = randomized(cfg, seed=11)
+    model = st.Transformer(cfg, members=2, half=False)
+    model.load_parameters(params, member=0)
+    model.load_parameters(randomized(cfg, seed=12), member=1)
+
+    feats_np = rng.standard_normal((2, 3, 12, 11)).astype(np.float32)
+    out = model.forward_features(tf.constant(feats_np)).numpy()
+    assert out.shape == (2, 3, 12, 5)
+
+    check_rolling_features(model, feats_np, out)
+
+    # One-hot forward_features matches discrete forward on a tied windowed model.
+    cfg_tied = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1, attention_window=3, max_positions=16)
+    m_tied = st.Transformer(cfg_tied, members=2, half=False).load_parameters(randomized(cfg_tied, seed=13))
+    toks = rng.integers(0, 7, (2, 2, 10))
+    one_hot = np.eye(7, dtype=np.float32)[toks]
+    np.testing.assert_allclose(
+        m_tied.forward_features(tf.constant(one_hot)).numpy(),
+        m_tied(tf.constant(toks)).numpy(),
+        atol=2e-5,
+    )
+
+
+def test_rolling_generation():
+    check_rolling_generation(st, logits_of, half=False)
+
+
+def test_feature_forward_with_dynamic_batch_and_length():
+    config = sequence.TransformerConfig(1, 8, 2, layers=1, attention_window=2, max_positions=9,
+                                        tied=False, output_size=3)
+    model = st.Transformer(config, half=False)
+    forward = tf.function(model.forward_features, input_signature=[tf.TensorSpec((1, None, None, 1), tf.float32)])
+    exported = sequence.export_step_model(config, model.member_parameters(), continuous_input=True)
+    for batch, length in ((1, 1), (2, 9)):
+        features = tf.Variable(np.linspace(-1, 1, batch * length, dtype=np.float32).reshape(1, batch, length, 1))
+        with tf.GradientTape() as tape:
+            outputs = forward(features)
+            loss = tf.reduce_sum(tf.square(outputs))
+        grad = tape.gradient(loss, features).numpy()
+        assert np.isfinite(grad).all() and np.any(grad)
+        expected = sequence.SequenceSession(exported, batch).run_features(features.numpy()[0])
+        np.testing.assert_allclose(outputs.numpy()[0], expected, atol=2e-5)
+    with pytest.raises(tf.errors.InvalidArgumentError):
+        forward(tf.zeros((1, 2, 10, 1)))
+
+
+def test_cross_attention_pool_mask_priors_and_gradients():
+    pool = st.CrossAttentionPool(2, 3, 4)
+    queries, keys = tf.zeros((1, 2, 2)), tf.zeros((1, 3, 3))
+    values = tf.constant([[[1.], [4.], [100.]]])
+    allowed = tf.constant([[[True, True, False], [False, False, False]]])
+    bias = tf.constant([0., np.log(2.), 0.], dtype=tf.float32)
+    with tf.GradientTape() as tape:
+        query, context = pool(queries, keys, values, bias=bias, allowed=allowed)
+        loss = tf.reduce_sum(context)
+    assert query.shape == (1, 2, 4)
+    np.testing.assert_allclose(context, [[[3.], [0.]]], atol=1e-6)
+    gradients = tape.gradient(loss, pool.trainable_variables)
+    assert len(gradients) == 4 and all(np.isfinite(g).all() for g in gradients)
+
+
+def test_full_score_archive_restores_all_members():
+    config = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1)
+    model = st.Transformer(config, members=2, half=False)
+    features = tf.one_hot(tf.reshape(tf.range(12) % 7, (2, 2, 3)), 7)
+    expected = model.forward_features(features)
+    archive = st.FullScoreArchive()
+    with pytest.raises(ValueError, match="no finite checkpoint"):
+        archive.restore(model)
+    assert archive.consider(model, tf.constant(0.25), 0)
+    for _, variable in model.named_parameters():
+        variable.assign_add(tf.ones_like(variable))
+    for step, score in enumerate([np.nan, -np.inf, 0.25, 0.5], start=1):
+        assert not archive.consider(model, score, step)
+    assert archive.step == 0
+    with pytest.raises(ValueError, match="do not match"):
+        archive.restore(model.select(0))
+    assert archive.restore(model) is model
+    np.testing.assert_array_equal(model.forward_features(features), expected)
+    assert archive.consider(model, 0.2, 5) and archive.step == 5

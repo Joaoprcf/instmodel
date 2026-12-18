@@ -65,11 +65,13 @@ class OneHotDenseEncoder(tf.keras.layers.Layer):
         self.dense = layers.Dense(output_dim, use_bias=False, dtype=tf.float32)
 
     def call(self, raw_ids):
-        int_ids = tf.reshape(tf.cast(tf.math.round(raw_ids), self.key_dtype), [-1])
+        rounded = tf.math.round(raw_ids)
+        valid = tf.math.is_finite(rounded) & (rounded >= -2147483648.0) & (rounded < 2147483648.0)
+        int_ids = tf.cast(tf.where(valid, rounded, tf.zeros_like(rounded)), self.key_dtype)
         bucket_idx = tf.fill(tf.shape(int_ids), tf.constant(self.oov_bucket, dtype=self.key_dtype))
         for id_, bucket in self._id_to_bucket.items():
             bucket_idx = tf.where(
-                tf.equal(int_ids, tf.constant(id_, dtype=self.key_dtype)),
+                valid & tf.equal(int_ids, tf.constant(id_, dtype=self.key_dtype)),
                 tf.constant(bucket, dtype=self.key_dtype),
                 bucket_idx,
             )
@@ -110,9 +112,11 @@ class MultiOneHotDenseEncoder(tf.keras.layers.Layer):
         if len(inputs) != 1:
             raise ValueError("Dense expects exactly one input in the list.")
         x = inputs[0]
-        keep = [i for i in range(int(x.shape[1])) if i not in self.feature_indexes]
-        encoded = [enc(x[:, i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
-        return tf.concat([tf.gather(x, keep, axis=1)] + encoded, axis=-1)
+        keep = [i for i in range(int(x.shape[-1])) if i not in self.feature_indexes]
+        encoded = [enc(x[..., i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
+        # An empty Python list would be inferred as float32 when all columns are IDs.
+        kept = tf.gather(x, tf.constant(keep, dtype=tf.int32), axis=-1)
+        return tf.concat([kept] + encoded, axis=-1)
 
 
 class DataBuffer(_core.DataBuffer):
@@ -180,14 +184,14 @@ class Dense(_core.Dense, ComputationOp):
     def __init__(self, output_size, activation=None, use_bias=True, name=None):
         super().__init__(output_size, activation, use_bias, name)
         self.keras_layer = layers.Dense(
-            output_size, activation=activation, use_bias=use_bias, name=name
+            self.output_size, activation=activation, use_bias=use_bias, name=name
         )
 
 
 class CopyMaskedComputation(_core.CopyMaskedComputation, ComputationOp):
     def _build(self, inputs):
         idx = tf.constant(self.indexes, dtype=tf.int32)
-        gathered = layers.Lambda(lambda x: tf.gather(x, indices=idx, axis=1))(inputs[0].tensor)
+        gathered = layers.Lambda(lambda x: tf.gather(x, indices=idx, axis=-1))(inputs[0].tensor)
         return DataBuffer(gathered, op=self, inputs=inputs)
 
 
@@ -212,7 +216,7 @@ class MultiIdEmbeddings(_core.MultiIdEmbeddings, ComputationOp):
     ):
         super().__init__(feature_indexes, training_ids, output_dims, name)
         self.layer = self.keras_layer = MultiOneHotDenseEncoder(
-            feature_indexes=feature_indexes, training_ids=training_ids, output_dims=output_dims
+            feature_indexes=self.feature_indexes, training_ids=self.training_ids, output_dims=self.output_dims
         )
 
 
@@ -226,8 +230,63 @@ class SingleIdEmbeddings(_core.SingleIdEmbeddings, ComputationOp):
     ):
         super().__init__(train_ids, output_dim, internal_input_index, name)
         self.layer = self.keras_layer = OneHotDenseEncoder(
-            train_ids=train_ids, output_dim=output_dim, default_id=self.default_id
+            train_ids=self.train_ids, output_dim=self.output_dim, default_id=self.default_id
         )
+
+    def _build(self, inputs):
+        idx = self.internal_input_index
+        col = layers.Lambda(lambda x: x[..., idx])(inputs[0].tensor)
+        return DataBuffer(self.layer(col), op=self, inputs=inputs)
+
+
+@tf.keras.utils.register_keras_serializable(package="instmodel")
+class _LayerNormalization(layers.LayerNormalization):
+    def call(self, inputs):
+        # Center first, as in LAYER_NORM. Scaling x and its mean separately
+        # loses precision when the feature values have a large common offset.
+        x = tf.cast(inputs, self.variable_dtype)
+        mean, variance = tf.nn.moments(x, axes=[-1], keepdims=True)
+        normalized = (x - mean) / tf.sqrt(variance + self.epsilon)
+        return tf.cast(normalized * self.gamma + self.beta, self.compute_dtype)
+
+
+class LayerNorm(_core.LayerNorm, ComputationOp):
+    def __init__(self, epsilon=1e-5, name=None):
+        super().__init__(epsilon, name)
+        self.keras_layer = _LayerNormalization(axis=-1, epsilon=self.epsilon, name=name)
+
+    def _ln_params(self):
+        gamma, beta = self.keras_layer.get_weights()
+        return np.asarray(gamma, dtype=np.float32), np.asarray(beta, dtype=np.float32)
+
+
+class Embedding(_core.Embedding, ComputationOp):
+    def __init__(self, num_embeddings: int, dim: int, internal_input_index: int = 0, name: Optional[str] = None):
+        super().__init__(num_embeddings, dim, internal_input_index, name)
+        self.keras_layer = layers.Embedding(self.num_embeddings, self.dim, name=name)
+
+    def _build(self, inputs):
+        idx, size = self.internal_input_index, self.num_embeddings
+
+        def checked_ids(x):
+            # Keras wraps negative indices. Check before casting so non-finite
+            # and overflowing values cannot turn into valid table indices.
+            ids = tf.math.round(x[..., idx])
+            check = tf.debugging.assert_equal(
+                (ids >= 0) & (ids < size), True, message=f"EMBEDDING id outside [0, {size})"
+            )
+            with tf.control_dependencies([check]):
+                return tf.cast(ids, tf.int32)
+
+        # XLA discards Assert ops, silently turning invalid ids into valid rows.
+        # Let Keras keep its default JIT policy for graphs without this layer.
+        check_layer = layers.Lambda(checked_ids)
+        check_layer.supports_jit = False
+        ids = check_layer(inputs[0].tensor)
+        return DataBuffer(self.keras_layer(ids), op=self, inputs=inputs)
+
+    def _linear_params(self):
+        return self.keras_layer.get_weights()[0], None
 
 
 class NormalizationComputation(_core.NormalizationComputation, ComputationOp):
@@ -342,14 +401,40 @@ class AddHeads(_core.AddHeads, _TfHeads):
     _combine = staticmethod(tf.add)
 
 
+def _keras_output(inputs, output):
+    """Connect unused declared inputs, while rejecting missing dependencies."""
+    declared = set(inputs)
+    seen = set()
+    stack = [output]
+    while stack:
+        buf = stack.pop()
+        if buf in seen:
+            continue
+        seen.add(buf)
+        if buf in declared:
+            continue
+        if buf.op is None:
+            raise ValueError(f"{buf} is not a declared input of this ModelGraph.")
+        stack.extend(buf.inputs)
+
+    # Keras requires every input to feed a layer. Identity connects unused
+    # inputs without mixing their values (including NaNs) into the result.
+    unused = [buf.tensor for buf in inputs if buf not in seen]
+    if unused or output in declared:
+        return layers.Identity()([output.tensor, *unused])[0]
+    return output.tensor
+
+
 class ModelGraph(_core.ModelGraph, ComputationOp):
     """Graph from input buffers to an output buffer; trains as a Keras Model and exports instructions."""
 
-    def __init__(self, input_buffers, output_buffer: DataBuffer, name=None):
+    _concatenate = Concatenate
+
+    def __init__(self, input_buffers, output_buffer, name=None):
         super().__init__(input_buffers, output_buffer)
         self._keras_model = Model(
             inputs=[buf.tensor for buf in self.input_buffers],
-            outputs=self.output_buffer.tensor,
+            outputs=_keras_output(self.input_buffers, self.output_buffer),
             name=name,
         )
 

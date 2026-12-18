@@ -68,19 +68,29 @@ class Transformer(nn.Module):
         return F.layer_norm(x, x.shape[-1:], eps=self.config.epsilon) * weight[:, None, 0] + weight[:, None, 1]
 
     def forward(self, tokens):
-        """Logits ``[members, batch, time, vocab]`` (float32) for long ``tokens[members, batch, time]``."""
+        """Outputs ``[members, batch, time, readout]`` (float32) for long ``tokens[members, batch, time]``."""
         c = self.config
+        if tokens.ndim != 3 or tokens.shape[0] != self.members:
+            raise ValueError("expected tokens[members, batch, time]")
         k, b, t = tokens.shape
-        if t > c.max_positions:
-            raise ValueError("sequence exceeds max_positions")
-        member = torch.arange(k, device=tokens.device)[:, None, None]
+        if not 1 <= t <= c.max_positions:
+            raise ValueError("sequence length must be in [1, max_positions]")
+        if tokens.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
+            tokens = tokens.long()  # The vocabulary bound may exceed the token storage dtype.
+        stride = c.vocab_size + (2 * c.features.rows if c.features else 0)
+        offset = torch.arange(k, device=tokens.device)[:, None, None] * stride
+        ids = tokens + offset
+        if k > 1 or c.features is not None:
+            # An invalid id must fail embedding lookup even if it lands in an adjacent table.
+            ids = ids.masked_fill((tokens < 0) | (tokens >= c.vocab_size), -1)
         if c.features is None:
-            x = F.embedding(tokens + member * c.vocab_size, self.embedding.flatten(0, 1))
+            x = F.embedding(ids, self.embedding.flatten(0, 1))
         else:
             ordinal, index = self.segment_features(tokens)
             tables = torch.cat((self.embedding, self.ordinal, self.index), 1)
-            ids = torch.stack((tokens, ordinal + c.vocab_size, index + c.vocab_size + c.features.rows), -1)
-            x = F.embedding(ids + member[..., None] * tables.shape[1], tables.flatten(0, 1)).sum(-2)
+            ordinal_offset = offset + c.vocab_size
+            ids = torch.stack((ids, ordinal_offset + ordinal, ordinal_offset + c.features.rows + index), -1)
+            x = F.embedding(ids, tables.flatten(0, 1)).sum(-2)
         with torch.autocast("cuda", torch.bfloat16, enabled=tokens.is_cuda and self.bf16):
             return self._layers(x.reshape(k, b * t, -1), k, b, t)
 
@@ -102,6 +112,11 @@ class Transformer(nn.Module):
 
     def _layers(self, x, k, b, t):
         c = self.config
+        attn_mask = None
+        if c.attention_window is not None:
+            idx = torch.arange(t, device=x.device)
+            diff = idx[:, None] - idx[None, :]
+            attn_mask = (diff >= 0) & (diff < c.attention_window)
         source = x
         for step in range(c.loops):
             if step and c.inject:
@@ -109,12 +124,12 @@ class Transformer(nn.Module):
             if c.pass_embed:
                 x = x + self.passes[:, step, None]
             for block in self.blocks:
-                x = self._block(x, block, step, k, b, t)
+                x = self._block(x, block, step, k, b, t, attn_mask)
         readout = self.embedding.transpose(1, 2) if c.tied else self.readout
         logits = torch.baddbmm(self.readout_bias[:, None], self._norm(x, self.norm), readout)
         return logits.float().reshape(k, b, t, -1)
 
-    def _block(self, x, block, step, k, b, t):
+    def _block(self, x, block, step, k, b, t, attn_mask=None):
         c = self.config
         d, head, row = c.width, c.head_dim, step if c.pass_norms else 0
         hidden = self._norm(x, block["norm1"][:, row])
@@ -124,7 +139,10 @@ class Transformer(nn.Module):
         q, kk, v = qkv.split((d, c.kv_heads * head, c.kv_heads * head), -1)
         q = q.reshape(k * b, t, c.heads, head).transpose(1, 2)
         kk, v = (z.reshape(k * b, t, c.kv_heads, head).transpose(1, 2) for z in (kk, v))
-        y = F.scaled_dot_product_attention(q, kk, v, is_causal=True, enable_gqa=True)
+        if attn_mask is None:
+            y = F.scaled_dot_product_attention(q, kk, v, is_causal=True, enable_gqa=True)
+        else:
+            y = F.scaled_dot_product_attention(q, kk, v, attn_mask=attn_mask, is_causal=False, enable_gqa=True)
         x = x + torch.baddbmm(block["out_bias"][:, None], y.transpose(1, 2).reshape(k, b * t, d), block["out"])
         hidden = F.gelu(torch.baddbmm(block["up_bias"][:, None], self._norm(x, block["norm2"][:, row]), block["up"]))
         return x + torch.baddbmm(block["down_bias"][:, None], hidden, block["down"])

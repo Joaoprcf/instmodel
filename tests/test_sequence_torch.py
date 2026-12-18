@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from instmodel import sequence
-from test_sequence import CONFIGS, randomized, tokens_for
+from test_sequence import CONFIGS, check_rolling_features, check_rolling_generation, randomized, tokens_for
 
 torch = st = None
 
@@ -241,3 +241,63 @@ def test_schedule_endpoints():
     assert st.schedule(0.03, 1.0) == pytest.approx(1.0)
     assert st.schedule(1, 1.0) == pytest.approx(0.02)
     assert st.schedule(0.5, 2.0, warmup=0.0, floor=0.0) == pytest.approx(1.0)
+
+
+def test_continuous_input_output_size_and_window_parity_torch():
+    rng = np.random.default_rng(51)
+    # 1. Continuous input + untied custom output_size + sliding window.
+    cfg = sequence.TransformerConfig(
+        vocab_size=11,
+        width=8,
+        heads=2,
+        kv_heads=1,
+        layers=2,
+        tied=False,
+        output_size=5,
+        max_positions=24,
+        attention_window=4,
+    )
+    params = randomized(cfg, seed=11)
+    model = st.Transformer(cfg, members=2, bf16=False)
+    model.load_parameters(params, member=0)
+    model.load_parameters(randomized(cfg, seed=12), member=1)
+
+    feats_np = rng.standard_normal((2, 3, 12, 11)).astype(np.float32)
+    feats = torch.tensor(feats_np, requires_grad=True)
+    out = model.forward_features(feats)
+    assert out.shape == (2, 3, 12, 5)
+    out.square().mean().backward()
+    assert torch.isfinite(feats.grad).all() and feats.grad.abs().sum() > 0
+
+    check_rolling_features(model, feats_np, out.detach().numpy())
+
+    # 2. One-hot forward_features matches discrete forward on a tied model with window.
+    cfg_tied = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1, attention_window=3, max_positions=16)
+    m_tied = st.Transformer(cfg_tied, members=2, bf16=False).load_parameters(randomized(cfg_tied, seed=13))
+    toks = torch.as_tensor(rng.integers(0, 7, (2, 2, 10))).long()
+    one_hot = torch.nn.functional.one_hot(toks, 7).float()
+    with torch.no_grad():
+        torch.testing.assert_close(m_tied.forward_features(one_hot), m_tied(toks), atol=2e-5, rtol=1e-5)
+        stepped_t = sequence.SequenceSession(
+            sequence.export_step_model(cfg_tied, m_tied.member_parameters(0)), sequences=2
+        ).run(toks[0].numpy())
+        np.testing.assert_allclose(m_tied(toks)[0].numpy(), stepped_t, atol=2e-5)
+
+
+def test_rolling_generation():
+    check_rolling_generation(st, logits_of)
+
+
+@pytest.mark.parametrize("name", ["plain", "features"])
+def test_tokens_cannot_index_another_members_table(name):
+    config = config_of(name)
+    model = st.Transformer(config, members=2)
+    for first, second in ((config.vocab_size, 0), (0, -1)):
+        with pytest.raises(IndexError):
+            model(torch.tensor([[[first]], [[second]]]))
+
+
+def test_byte_tokens_can_use_the_full_vocabulary():
+    model = st.Transformer(sequence.TransformerConfig(256, 8, 2), members=2)
+    tokens = torch.tensor([[[255, 0]], [[0, 255]]], dtype=torch.uint8)
+    torch.testing.assert_close(model(tokens), model(tokens.long()))
