@@ -5,6 +5,7 @@ Each backend subclasses these ops and supplies `_build(inputs)` (create the outp
 `_bn_stats()` -> (gamma, beta, moving_mean, moving_variance).
 """
 
+import operator
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -23,12 +24,24 @@ def as_list(inputs):
     return inputs if isinstance(inputs, list) else [inputs]
 
 
+def _integer(value, label, minimum=0):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer.")
+    try:
+        value = operator.index(value)
+    except TypeError:
+        raise ValueError(f"{label} must be an integer.") from None
+    if value < minimum:
+        raise ValueError(f"{label} must be {'positive' if minimum else 'non-negative'}.")
+    return value
+
+
 def as_shape(shape_or_os):
-    return (shape_or_os,) if isinstance(shape_or_os, int) else shape_or_os
+    return (shape_or_os,) if isinstance(shape_or_os, (int, np.integer)) else shape_or_os
 
 
 def _new_buffer(ms, size):
-    ms["buffer_sizes"].append(size)
+    ms["buffer_sizes"].append(_integer(size, "Buffer size", 1))
     return len(ms["buffer_sizes"]) - 1
 
 
@@ -48,7 +61,8 @@ def _const(value):
         return True, float(arr.flat[0]), None
     if arr.ndim != 1:
         raise ValueError(f"Constant must be a scalar or 1D vector, got shape {arr.shape}.")
-    return False, None, arr
+    # Backends can capture the value at construction, before the graph is exported.
+    return False, None, arr.copy()
 
 
 def _const_param(ms, is_scalar, scalar, vector, size):
@@ -104,10 +118,10 @@ class DataBuffer:
 
     def __init__(self, op=None, inputs=None):
         self.op = op
-        self.inputs = inputs if inputs is not None else []
+        self.inputs = list(inputs) if inputs is not None else []
 
     def __getitem__(self, key):
-        if isinstance(key, int):
+        if isinstance(key, (int, np.integer)):
             indexes = [key]
         elif isinstance(key, slice):
             indexes = list(range(self.os))[key]
@@ -115,6 +129,8 @@ class DataBuffer:
             indexes = list(key)
         else:
             raise TypeError("Unsupported index type for DataBuffer: " + str(type(key)))
+        # Python negative subscripts are relative to this buffer's feature axis.
+        indexes = [int(i) + self.os if isinstance(i, (int, np.integer)) and i < 0 else i for i in indexes]
         return self._copy_masked(indexes)([self])
 
 
@@ -161,6 +177,9 @@ class ActivationComputation(_Op):
         self.activation = activation.upper()
         self.name = name
 
+    def _check(self, inputs):
+        _expect_one(inputs, "ActivationComputation expects exactly one input.")
+
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         _expect_one(input_indices, "ActivationComputation expects exactly one input.")
         target = _target(model_structure, input_indices[0], self.in_place, weights_visited)
@@ -194,7 +213,7 @@ class Dense(_Op):
     def __init__(self, output_size, activation=None, use_bias=True, name=None):
         super().__init__()
         self.input_size = None
-        self.output_size = output_size
+        self.output_size = _integer(output_size, "Dense output_size", 1)
         self.activation = activation
         self.use_bias = use_bias
         self.name = name
@@ -223,8 +242,13 @@ class Dense(_Op):
 class CopyMaskedComputation(_Op):
     def __init__(self, indexes, name=None):
         super().__init__()
-        self.indexes = indexes
+        self.indexes = [_integer(i, "CopyMaskedComputation index") for i in indexes]
         self.name = name
+
+    def _check(self, inputs):
+        _expect_one(inputs, "CopyMaskedComputation expects exactly one input.")
+        if any(i >= inputs[0].os for i in self.indexes):
+            raise ValueError(f"CopyMaskedComputation index out of range [0, {inputs[0].os}).")
 
     def _out_size(self, inputs):
         return len(self.indexes)
@@ -232,7 +256,7 @@ class CopyMaskedComputation(_Op):
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         out = _new_buffer(model_structure, len(self.indexes))
         model_structure["instructions"].append(
-            {"type": "COPY_MASKED", "input": input_indices[0], "output": out, "indexes": self.indexes}
+            {"type": "COPY_MASKED", "input": input_indices[0], "output": out, "indexes": self.indexes.copy()}
         )
         return out
 
@@ -263,13 +287,19 @@ class MultiIdEmbeddings(_Op):
 
     def __init__(self, feature_indexes, training_ids, output_dims, name=None):
         super().__init__()
-        self.feature_indexes = feature_indexes
-        self.training_ids = training_ids
-        self.output_dims = output_dims
+        if not len(feature_indexes) == len(training_ids) == len(output_dims):
+            raise ValueError("MultiIdEmbeddings feature_indexes, training_ids and output_dims must have equal length.")
+        self.feature_indexes = [_integer(i, "MultiIdEmbeddings feature index") for i in feature_indexes]
+        if len(set(self.feature_indexes)) != len(self.feature_indexes):
+            raise ValueError("MultiIdEmbeddings feature indexes must be unique.")
+        self.training_ids = [list(ids) for ids in training_ids]
+        self.output_dims = [_integer(d, "MultiIdEmbeddings output dimension", 1) for d in output_dims]
         self.name = name
 
     def _check(self, inputs):
         _expect_one(inputs, "MultiIdEmbeddings expects exactly one input buffer.")
+        if any(i >= inputs[0].os for i in self.feature_indexes):
+            raise ValueError(f"MultiIdEmbeddings feature index out of range [0, {inputs[0].os}).")
 
     def _out_size(self, inputs):
         return inputs[0].os + self.layer.added_buffer_size
@@ -298,12 +328,11 @@ class SingleIdEmbeddings(_Op):
 
     def __init__(self, train_ids, output_dim, internal_input_index=0, name=None):
         super().__init__()
-        if internal_input_index < 0:
-            raise ValueError("SingleIdEmbeddings internal_input_index must be non-negative.")
-        self.output_dim = int(output_dim)
+        self.output_dim = _integer(output_dim, "SingleIdEmbeddings output_dim", 1)
         self.default_id = -1
-        self.train_ids = list(dict.fromkeys(train_ids))
-        self.internal_input_index = int(internal_input_index)
+        # Preserve duplicates for the encoder's bucket_ids validation.
+        self.train_ids = list(train_ids)
+        self.internal_input_index = _integer(internal_input_index, "SingleIdEmbeddings internal_input_index")
         self.name = name
 
     def _check(self, inputs):
@@ -402,13 +431,9 @@ class LayerNorm(_Op):
 class Embedding(_Op):
     def __init__(self, num_embeddings, dim, internal_input_index=0, name=None):
         super().__init__()
-        if num_embeddings < 1 or dim < 1:
-            raise ValueError("Embedding requires num_embeddings >= 1 and dim >= 1.")
-        if internal_input_index < 0:
-            raise ValueError("Embedding internal_input_index must be non-negative.")
-        self.num_embeddings = int(num_embeddings)
-        self.dim = int(dim)
-        self.internal_input_index = int(internal_input_index)
+        self.num_embeddings = _integer(num_embeddings, "Embedding num_embeddings", 1)
+        self.dim = _integer(dim, "Embedding dim", 1)
+        self.internal_input_index = _integer(internal_input_index, "Embedding internal_input_index")
         self.name = name
 
     def _check(self, inputs):
@@ -617,7 +642,7 @@ class Multiply(_BufferReduce):
 
 
 def _check_heads(data_size, heads_size):
-    if data_size % heads_size != 0:
+    if heads_size <= 0 or data_size % heads_size != 0:
         raise ValueError(
             f"Data buffer size ({data_size}) must be divisible by heads buffer size ({heads_size})."
         )
@@ -683,7 +708,11 @@ class ModelGraph(ComputationOp):
 
     def __init__(self, input_buffers, output_buffer):
         super().__init__()
-        self.input_buffers = as_list(input_buffers)
+        self.input_buffers = list(as_list(input_buffers))
+        if not self.input_buffers or not all(isinstance(buf, DataBuffer) for buf in self.input_buffers):
+            raise ValueError("ModelGraph requires one or more input buffers.")
+        if len({id(buf) for buf in self.input_buffers}) != len(self.input_buffers):
+            raise ValueError("ModelGraph input buffers must be distinct.")
         self.output_slices = None
         if isinstance(output_buffer, dict):
             if not output_buffer:
@@ -694,22 +723,26 @@ class ModelGraph(ComputationOp):
                     raise ValueError(f"Output head name must be a non-empty string, got {head_name!r}.")
                 if not isinstance(buf, DataBuffer):
                     raise TypeError(f"Output head {head_name!r} must be a DataBuffer, got {type(buf).__name__}.")
-                slices[head_name] = [offset, buf.os]
-                offset += buf.os
+                width = _integer(buf.os, f"Output head {head_name!r} width", 1)
+                slices[head_name] = [offset, width]
+                offset += width
                 heads.append(buf)
             self.output_slices = slices
             output_buffer = heads[0] if len(heads) == 1 else self._concatenate()(heads)
+        if not isinstance(output_buffer, DataBuffer):
+            raise TypeError("ModelGraph output must be a DataBuffer or a dict of named buffers.")
         self.output_buffer = output_buffer
 
     @property
     def os(self):
         return self.output_buffer.os
 
-    def _emit(self, visited, weights_visited, ms, nested):
-        input_ids = set(visited.keys())
+    def _emit(self, visited, weights_visited, ms):
+        input_ids = set(visited)
         output_id = id(self.output_buffer)
         consumer_edges = _count_consumer_edges(self.output_buffer, input_ids)
 
+        active = set()
         stack = [(self.output_buffer, False)]
         while stack:
             buf, ready = stack.pop()
@@ -717,6 +750,7 @@ class ModelGraph(ComputationOp):
             if bid in visited:
                 continue
             if ready:
+                active.remove(bid)
                 input_idx = [visited[id(inp)] for inp in buf.inputs]
                 can_inplace = (
                     len(buf.inputs) == 1
@@ -734,12 +768,15 @@ class ModelGraph(ComputationOp):
                         weights_visited.pop("_can_inplace", None)
                     else:
                         weights_visited["_can_inplace"] = prev
+                if ms["buffer_sizes"][idx] != buf.os:
+                    raise ValueError(f"{type(buf.op).__name__} exported width does not match output size {buf.os}.")
                 visited[bid] = idx
             elif buf.op is None:
-                if nested and isinstance(buf, InputBuffer):
-                    raise ValueError(f"{buf} is not an input of the nested ModelGraph.")
-                visited[bid] = _new_buffer(ms, buf.os)
+                raise ValueError(f"{buf} is not a declared input of this ModelGraph.")
             else:
+                if bid in active:
+                    raise ValueError("Cycle in ModelGraph inputs.")
+                active.add(bid)
                 stack.append((buf, True))
                 for inp in reversed(buf.inputs):
                     if id(inp) not in visited:
@@ -748,10 +785,18 @@ class ModelGraph(ComputationOp):
         return visited[output_id]
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
+        if len(input_indices) != len(self.input_buffers):
+            raise ValueError(f"Nested ModelGraph expected {len(self.input_buffers)} inputs, got {len(input_indices)}.")
         visited = {}
         for buffer, idx in zip(self.input_buffers, input_indices):
-            visited.setdefault(id(buffer), idx)
-        return self._emit(visited, weights_visited, model_structure, nested=True)
+            size = model_structure["buffer_sizes"][idx]
+            if size != buffer.os:
+                raise ValueError(f"Nested ModelGraph expected input size {buffer.os}, got {size}.")
+            visited[id(buffer)] = idx
+        out = self._emit(visited, weights_visited, model_structure)
+        # A passthrough looks like a new node to the caller's consumer count.
+        # Give it its own storage before a downstream op can overwrite the original.
+        return _target(model_structure, out, False) if out in input_indices else out
 
     def create_instruction_model(self, features=None, weights_visited=None):
         ms = {
@@ -762,23 +807,25 @@ class ModelGraph(ComputationOp):
             "bias": [],
             "parameters": [],
         }
+        # Indices are local to the freshly allocated model tables.
         if weights_visited is None:
-            weights_visited = {"weights": {}, "parameters": {}, "maps": {}}
-        visited = {}
-        for buffer in self.input_buffers:
-            if id(buffer) not in visited:
-                visited[id(buffer)] = _new_buffer(ms, buffer.os)
-        feature_size = sum(ms["buffer_sizes"][i] for i in visited.values())
+            weights_visited = {}
+        weights_visited.update(weights={}, parameters={}, maps={})
+        visited = {id(buffer): _new_buffer(ms, buffer.os) for buffer in self.input_buffers}
+        feature_size = sum(ms["buffer_sizes"])
         ms["feature_size"] = feature_size
+        if isinstance(features, str):
+            raise ValueError("Expected a sequence of feature names, got a single string.")
+        if features is not None:
+            features = list(features)
         if features:
             parsed = parse_feature_size(features)
             if parsed != feature_size:
                 raise ValueError(f"features declare width {parsed}, expected feature_size {feature_size}.")
-            ms["features"] = list(features)
-        out_idx = self._emit(visited, weights_visited, ms, nested=False)
+            ms["features"] = features
+        out_idx = self._emit(visited, weights_visited, ms)
         if out_idx != len(ms["buffer_sizes"]) - 1 or not ms["instructions"]:
-            copied = _new_buffer(ms, ms["buffer_sizes"][out_idx])
-            ms["instructions"].append({"type": "COPY", "input": out_idx, "output": copied, "internal_index": 0})
+            _target(ms, out_idx, False)
         if self.output_slices is not None:
             ms["output_slices"] = {k: list(v) for k, v in self.output_slices.items()}
         return ms
@@ -816,14 +863,25 @@ def create_stair_structure(ns, features_len, hidden_sizes=None, use_batch_norm=F
     return ns.ModelGraph(inp, out), ops
 
 
+def _validation_inputs(model, data):
+    """Keep validation fixtures flat, splitting columns only for the backend call."""
+    buffers = getattr(model, "input_buffers", None)
+    if not buffers:
+        return data
+    widths = [buf.os for buf in buffers]
+    if data.ndim < 2 or data.shape[-1] != sum(widths):
+        raise ValueError(f"Expected validation inputs with {sum(widths)} columns, got shape {data.shape}.")
+    return data if len(widths) == 1 else np.split(data, np.cumsum(widths[:-1]), axis=-1)
+
+
 def generate_validation_data(features, model, means=None, stds=None):
-    """Random inputs (optionally scaled by stds and shifted by means) with the model's outputs."""
-    input_data = np.random.randn(10, len(features)).astype(np.float32)
+    """Random inputs and model outputs, with one column per expanded feature component."""
+    input_data = np.random.randn(10, parse_feature_size(features)).astype(np.float32)
     if stds is not None:
-        input_data = input_data * (np.array(stds) + 1e-6)
+        input_data *= np.asarray(stds, dtype=np.float32) + 1e-6
     if means is not None:
-        input_data = input_data + np.array(means)
-    output_data = model.predict_on_batch(input_data)
+        input_data += np.asarray(means, dtype=np.float32)
+    output_data = model.predict_on_batch(_validation_inputs(model, input_data))
     return {"inputs": input_data.tolist(), "expected_outputs": output_data.tolist()}
 
 
@@ -855,8 +913,8 @@ def score_selection(model, x_data, y_data):
 def validate_predictions(model, validation_data, label):
     x_val = np.array(validation_data["inputs"])
     y_expected = np.array(validation_data["expected_outputs"])
-    y_pred = model.predict(x_val)
-    if np.allclose(y_expected, y_pred, atol=1e-6):
+    y_pred = model.predict(_validation_inputs(model, x_val))
+    if y_expected.shape == y_pred.shape and np.allclose(y_expected, y_pred, atol=1e-6):
         print(f"{label} model validation successful: predictions match expected outputs.")
         return
     print(f"{label} model validation failed.")

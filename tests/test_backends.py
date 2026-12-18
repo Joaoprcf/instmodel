@@ -454,8 +454,9 @@ def test_clip_vectorized_in_pipeline(B):
 
 def test_validation_data_and_scoring(B):
     model = B.ff_model([3, 4, 1], B.INPLACE, "rs")
-    im = model.create_instruction_model()
-    im["validation_data"] = B.generate_validation_data(["a", "b", "c"], model, means=[1, 2, 3], stds=[1, 1, 2])
+    features = ["a", "vec[2]"]
+    im = model.create_instruction_model(features)
+    im["validation_data"] = B.generate_validation_data(features, model, means=[1, 2, 3], stds=[1, 1, 2])
     validate_instruction_model(im)
 
     x = np.random.randn(30, 3).astype(np.float32)
@@ -551,7 +552,11 @@ def test_torch_deterministic_state_dict_keys_and_fresh_process_reload():
     assert sum("shared_dense.weight" in k for k in keys) == 1  # weight-tied op registered once
 
     m2.get_torch().load_state_dict(m1.get_torch().state_dict(), strict=True)
-    x = torch.tensor([[1.0, 0.5, -0.5, 2.0], [3.0, -1.0, 0.25, 0.0]], dtype=torch.float32)
+    x = torch.tensor(
+        [[1.0, 0.5, -0.5, 2.0], [3.0, -1.0, 0.25, 0.0]],
+        dtype=torch.float32,
+        device=next(m1.get_torch().parameters()).device,
+    )
     y1, y2 = m1.get_torch()(x), m2.get_torch()(x)
     torch.testing.assert_close(y1, y2, atol=0.0, rtol=0.0)
     y1.square().sum().backward()
@@ -593,6 +598,87 @@ def test_feature_width_validation(B):
         model.create_instruction_model(["a", "b"])
     with pytest.raises(ValueError, match="Invalid feature format"):
         model.create_instruction_model(["a", "vec[0]", "b[4]"])
+
+
+def test_vector_feature_validation_data(B):
+    a, b = B.InputBuffer(1), B.InputBuffer(2)
+    model = B.ModelGraph([a, b], B.Concatenate()([b, a]))
+    with pytest.raises(ValueError, match="string"):
+        model.create_instruction_model("abc")
+    features = ["a", "b[2]"]
+    im = model.create_instruction_model(iter(features))
+    assert im["features"] == features
+    data = B.generate_validation_data(features, model, means=[1, 2, 3], stds=[1, 1, 2])
+    assert np.shape(data["inputs"]) == (10, 3)
+    im["validation_data"] = data
+    validate_instruction_model(im)
+    B.validate_model(model, data)
+    with pytest.raises(ValueError, match="3 columns"):
+        B.generate_validation_data(["a", "b"], model)
+
+
+def test_nested_passthrough_preserves_shared_buffer(B):
+    inner = B.InputBuffer(2)
+    passthrough = B.ModelGraph(inner, inner)
+    inp = B.InputBuffer(2)
+    shared = B.ShiftVectorized(1.0)(inp)
+    scaled = B.ScaleVectorized(2.0, in_place=True)(passthrough(shared))
+    model = B.ModelGraph(inp, {"scaled": scaled, "original": shared})
+    x = np.array([[1.0, -2.0]], dtype=np.float32)
+    im, _ = roundtrip(model, x)
+    np.testing.assert_array_equal(instruction_model_inference(im, x)[-1], [[4, -2, 2, -1]])
+
+
+def test_invalid_graph_inputs(B):
+    a, b = B.InputBuffer(2), B.InputBuffer(3)
+    with pytest.raises(ValueError, match="distinct"):
+        B.ModelGraph([a, a], B.Add()([a, a]))
+    with pytest.raises(ValueError):
+        B.ModelGraph(a, B.Dense(2)(b)).create_instruction_model()
+    inner = B.ModelGraph(a, B.ShiftVectorized(1)(a))
+    with pytest.raises(ValueError):
+        B.ModelGraph(b, inner(b)).create_instruction_model()
+    with pytest.raises(ValueError):
+        B.ModelGraph([a, b], inner([a, b])).create_instruction_model()
+
+    # A cycle introduced after construction must not stall iterative export.
+    inner.output_buffer.inputs[0] = inner.output_buffer
+    with pytest.raises(ValueError, match="Cycle"):
+        inner.create_instruction_model()
+
+
+def test_export_snapshots_constants_and_uses_local_indices(B):
+    inp = B.InputBuffer(3)
+    values = np.array([2, 3], dtype=np.float32)
+    scaled = B.ScaleVectorized(values)(inp[np.array([-1, 0])])
+    values[:] = 0
+    model = B.ModelGraph(inp, B.Dense(1)(scaled))
+    cache = {"weights": {}, "parameters": {}, "maps": {}}
+    im = model.create_instruction_model(weights_visited=cache)
+    assert im["parameters"] == [[2, 3]]
+    assert im["instructions"][0]["indexes"] == [2, 0]
+    assert model.create_instruction_model(weights_visited=cache) == im
+    roundtrip(model, np.ones((2, 3), dtype=np.float32))
+
+
+def test_embedding_and_mask_shape_checks(B):
+    inp = B.InputBuffer(2)
+    with pytest.raises(ValueError, match="integer"):
+        B.Embedding(3, 2, internal_input_index=0.5)
+    with pytest.raises(ValueError, match="integer"):
+        B.SingleIdEmbeddings([1], 2, internal_input_index=True)
+    with pytest.raises(ValueError, match="positive"):
+        B.Embedding(3, 0)
+    with pytest.raises(ValueError, match="equal length"):
+        B.MultiIdEmbeddings([0, 1], [[1]], [2, 2])
+    with pytest.raises(ValueError, match="unique"):
+        B.MultiIdEmbeddings([0, 0], [[1], [2]], [2, 2])
+    with pytest.raises(ValueError, match="out of range"):
+        B.MultiIdEmbeddings([2], [[1]], [2])(inp)
+    with pytest.raises(ValueError, match="out of range"):
+        inp[[2, 0]]
+    with pytest.raises(ValueError, match="integer"):
+        inp[[0.5]]
 
 
 def test_p02_aliasing_passthrough_multiwidth_and_reuse_checks(B):

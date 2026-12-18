@@ -207,7 +207,7 @@ class MultiIdEmbeddings(_core.MultiIdEmbeddings, ComputationOp):
     ):
         super().__init__(feature_indexes, training_ids, output_dims, name)
         self.layer = MultiOneHotDenseEncoderTorch(
-            feature_indexes=feature_indexes, training_ids=training_ids, output_dims=output_dims
+            feature_indexes=self.feature_indexes, training_ids=self.training_ids, output_dims=self.output_dims
         )
 
     def _module(self):
@@ -227,7 +227,7 @@ class SingleIdEmbeddings(_core.SingleIdEmbeddings, ComputationOp):
     ):
         super().__init__(train_ids, output_dim, internal_input_index, name)
         self.layer = OneHotDenseEncoderTorch(
-            train_ids=train_ids, output_dim=output_dim, default_id=self.default_id
+            train_ids=self.train_ids, output_dim=self.output_dim, default_id=self.default_id
         )
 
     def _module(self):
@@ -291,7 +291,8 @@ class NormalizationComputation(_core.NormalizationComputation, ComputationOp):
         return self._bn
 
     def forward_op(self, x):
-        return self._bn(x)
+        # BatchNorm1d expects channels in dimension 1. Each leading position is a row.
+        return self._bn(x.reshape(-1, x.shape[-1])).reshape_as(x)
 
     def _bn_stats(self):
         bn = self._bn
@@ -369,12 +370,12 @@ class _InternalModule(nn.Module):
         self._output_buffer = output_buffer
         self._topo_order = []
         self._modules_dict = nn.ModuleDict()
-        self._op_keys = {}
-        self._type_counts = {}
         self._build_topo(output_buffer)
+        self._register_op_modules()
 
     def _build_topo(self, output_buffer):
-        visited = set()
+        visited = {id(buf) for buf in self._input_buffers}
+        active = set()
         stack = [(output_buffer, False)]
         while stack:
             buffer, ready = stack.pop()
@@ -382,41 +383,55 @@ class _InternalModule(nn.Module):
             if bid in visited:
                 continue
             if ready:
+                active.remove(bid)
                 visited.add(bid)
-                if buffer.op is not None:
-                    self._topo_order.append(buffer)
-                    self._register_op_modules(buffer.op)
-            elif isinstance(buffer, InputBuffer):
-                visited.add(bid)
+                self._topo_order.append(buffer)
+            elif buffer.op is None:
+                raise ValueError(f"{buffer} is not a declared input of this ModelGraph.")
             else:
+                if bid in active:
+                    raise ValueError("Cycle in ModelGraph inputs.")
+                active.add(bid)
                 stack.append((buffer, True))
                 for inp in reversed(buffer.inputs):
                     if id(inp) not in visited:
                         stack.append((inp, False))
 
-    def _register_op_modules(self, op):
-        if id(op) in self._op_keys or not isinstance(op, ComputationOp):
-            return
-        module = op._module()
-        if module is None:
-            return
-        name = getattr(op, "name", None)
-        if name:
-            if "." in name:
-                raise ValueError(f"Op name {name!r} cannot contain '.'.")
-            if name in self._modules_dict:
-                raise ValueError(f"Duplicate op name {name!r} across distinct ops.")
-            key = name
-        else:
-            prefix = type(op).__name__.lower()
-            idx = self._type_counts.get(prefix, 0)
-            key = f"{prefix}_{idx}"
-            while key in self._modules_dict:
-                idx += 1
+    def _register_op_modules(self):
+        # Reserve all explicit names before assigning any topological defaults.
+        modules, names = {}, set()
+        for buffer in self._topo_order:
+            op = buffer.op
+            if id(op) in modules or not isinstance(op, ComputationOp):
+                continue
+            module = op._module()
+            if module is None:
+                continue
+            name = getattr(op, "name", None)
+            if name:
+                if "." in name:
+                    raise ValueError(f"Op name {name!r} cannot contain '.'.")
+                if name in names:
+                    raise ValueError(f"Duplicate op name {name!r} across distinct ops.")
+                names.add(name)
+            modules[id(op)] = (op, module, name)
+
+        counts = {}
+        for op, module, name in modules.values():
+            if name:
+                key = name
+                # ModuleDict reserves attributes such as 'values' and 'items'.
+                while hasattr(self._modules_dict, key) or (key != name and key in names):
+                    key = "_" + key
+            else:
+                prefix = type(op).__name__.lower()
+                idx = counts.get(prefix, 0)
                 key = f"{prefix}_{idx}"
-            self._type_counts[prefix] = idx + 1
-        self._modules_dict[key] = module
-        self._op_keys[id(op)] = key
+                while key in names:
+                    idx += 1
+                    key = f"{prefix}_{idx}"
+                counts[prefix] = idx + 1
+            self._modules_dict[key] = module
 
     def forward(self, *inputs):
         tensor_map = {id(buf): x for buf, x in zip(self._input_buffers, inputs)}
@@ -442,8 +457,31 @@ _LOSSES = {
 }
 
 
-def _weighted_loss(loss_fn, pred, target, sample_weight):
-    w = sample_weight.reshape(-1)
+def _batch_loss(loss_fn, pred, target, sample_weight):
+    """Return the scalar training loss and its contribution to the epoch mean's denominator."""
+    class_divisor = None
+    if isinstance(loss_fn, nn.CrossEntropyLoss):
+        # Graph outputs are feature-last. PyTorch expects classes in dimension 1.
+        if target.shape == pred.shape:
+            target = target.float().movedim(-1, 1)
+        elif target.ndim == pred.ndim and target.shape[-1] == 1:
+            target = target.squeeze(-1)
+        pred = pred.movedim(-1, 1)
+        if target.dtype == torch.long and loss_fn.reduction == "mean":
+            # PyTorch averages over non-ignored class weights, including across batches.
+            valid = target != loss_fn.ignore_index
+            class_divisor = (valid.sum() if loss_fn.weight is None else loss_fn.weight[target[valid]].sum()).item()
+            if class_divisor == 0:
+                # There is no gradient contribution from a fully ignored or zero-weight batch.
+                return None, 0
+    elif isinstance(loss_fn, (nn.MSELoss, nn.L1Loss, nn.BCELoss, nn.BCEWithLogitsLoss)):
+        if pred.shape[-1] == 1 and pred.shape[:-1] == target.shape:
+            target = target.unsqueeze(-1)
+
+    divisor = len(pred) if class_divisor is None else class_divisor
+    if sample_weight is None:
+        return loss_fn(pred, target), divisor
+
     if isinstance(loss_fn, nn.modules.loss._Loss):
         prev = loss_fn.reduction
         loss_fn.reduction = "none"
@@ -453,10 +491,14 @@ def _weighted_loss(loss_fn, pred, target, sample_weight):
             loss_fn.reduction = prev
     else:
         per_elem = loss_fn(pred, target)
-        if per_elem.ndim == 0:
-            raise ValueError("sample_weight requires an nn._Loss or a callable returning per-sample losses.")
-    per_sample = per_elem if per_elem.ndim == 1 else per_elem.reshape(per_elem.shape[0], -1).mean(dim=-1)
-    return (per_sample * w).mean()
+    if not torch.is_tensor(per_elem) or per_elem.ndim == 0 or per_elem.shape[0] != pred.shape[0]:
+        raise ValueError("sample_weight requires a loss returning per-sample losses.")
+    weighted = per_elem.reshape(len(pred), -1) * sample_weight.reshape(-1, 1)
+    if getattr(loss_fn, "reduction", None) == "sum":
+        return weighted.sum(), divisor
+    if class_divisor is not None:
+        return weighted.sum() / divisor, divisor
+    return weighted.mean(), divisor
 
 
 class ModelGraph(_core.ModelGraph, ComputationOp):
@@ -509,10 +551,14 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
         return torch.tensor(np.asarray(a), dtype=torch.float32, device=self._device)
 
     def _tensors(self, x):
-        return [self._tensor(xi) for xi in x] if isinstance(x, list) else [self._tensor(x)]
+        tensors = [self._tensor(xi) for xi in _core.as_list(x)]
+        for i, (buf, tensor) in enumerate(zip(self.input_buffers, tensors)):
+            if buf.os == 1 and tensor.ndim == 1:
+                tensors[i] = tensor.unsqueeze(-1)
+        return tensors
 
     def fit(self, x, y, epochs=1, batch_size=32, verbose=1, shuffle=True, sample_weight=None):
-        """Returns the per-epoch mean loss, weighting samples when ``sample_weight`` is given."""
+        """Return the epoch loss using the configured reduction and optional per-sample weights."""
         module = self._active_module()
         module.train()
         xs = self._tensors(x)
@@ -523,6 +569,9 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
             y_all = self._tensor(y_arr)
         w_all = None if sample_weight is None else self._tensor(sample_weight)
         n_samples = xs[0].shape[0]
+        if w_all is not None and (w_all.ndim == 0 or len(w_all) != n_samples or w_all.numel() != n_samples):
+            raise ValueError("sample_weight must contain one weight per sample.")
+        sum_reduction = getattr(self._loss_fn, "reduction", None) == "sum"
         history = []
         for epoch in range(epochs):
             xe, ye, we = xs, y_all, w_all
@@ -530,25 +579,25 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
                 perm = torch.randperm(n_samples, device=self._device)
                 xe, ye = [t[perm] for t in xs], y_all[perm]
                 we = None if w_all is None else w_all[perm]
-            epoch_loss, n_batches = 0.0, 0
+            epoch_loss, epoch_divisor = 0.0, 0
             for start in range(0, n_samples, batch_size):
                 end = start + batch_size
                 y_batch = ye[start:end]
                 self._optimizer.zero_grad()
                 pred = module(*[t[start:end] for t in xe])
-                if we is None:
-                    loss = self._loss_fn(pred, y_batch)
-                else:
-                    loss = _weighted_loss(self._loss_fn, pred, y_batch, we[start:end])
+                loss, divisor = _batch_loss(self._loss_fn, pred, y_batch, None if we is None else we[start:end])
+                if loss is None:
+                    continue
                 loss.backward()
                 self._optimizer.step()
-                epoch_loss += loss.item()
-                n_batches += 1
-            avg_loss = epoch_loss / n_batches
-            history.append(avg_loss)
+                epoch_loss += loss.item() * (1 if sum_reduction else divisor)
+                epoch_divisor += divisor
+            if not sum_reduction:
+                epoch_loss = epoch_loss / epoch_divisor if epoch_divisor else float("nan")
+            history.append(epoch_loss)
             if verbose:
-                fmt = ".4f" if abs(avg_loss) > 1e-3 else ".4e"
-                print(f"Epoch {epoch + 1}/{epochs} - loss: {avg_loss:{fmt}}")
+                fmt = ".4f" if abs(epoch_loss) > 1e-3 else ".4e"
+                print(f"Epoch {epoch + 1}/{epochs} - loss: {epoch_loss:{fmt}}")
         return history
 
     def predict(self, x, verbose=0):
