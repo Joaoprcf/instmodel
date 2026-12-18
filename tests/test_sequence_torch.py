@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from instmodel import sequence
-from test_sequence import CONFIGS, randomized, tokens_for
+from test_sequence import CONFIGS, check_rolling_features, check_rolling_generation, randomized, tokens_for
 
 torch = st = None
 
@@ -269,9 +269,7 @@ def test_continuous_input_output_size_and_window_parity_torch():
     out.square().mean().backward()
     assert torch.isfinite(feats.grad).all() and feats.grad.abs().sum() > 0
 
-    exported = sequence.export_step_model(cfg, model.member_parameters(0), continuous_input=True, rolling=True)
-    stepped = sequence.SequenceSession(exported, sequences=3).run_features(feats_np[0])
-    np.testing.assert_allclose(out[0].detach().numpy(), stepped, atol=2e-5)
+    check_rolling_features(model, feats_np, out.detach().numpy())
 
     # 2. One-hot forward_features matches discrete forward on a tied model with window.
     cfg_tied = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1, attention_window=3, max_positions=16)
@@ -284,3 +282,22 @@ def test_continuous_input_output_size_and_window_parity_torch():
             sequence.export_step_model(cfg_tied, m_tied.member_parameters(0)), sequences=2
         ).run(toks[0].numpy())
         np.testing.assert_allclose(m_tied(toks)[0].numpy(), stepped_t, atol=2e-5)
+
+
+def test_rolling_generation():
+    check_rolling_generation(st, logits_of)
+
+
+@pytest.mark.parametrize("name", ["plain", "features"])
+def test_tokens_cannot_index_another_members_table(name):
+    config = config_of(name)
+    model = st.Transformer(config, members=2)
+    for first, second in ((config.vocab_size, 0), (0, -1)):
+        with pytest.raises(IndexError):
+            model(torch.tensor([[[first]], [[second]]]))
+
+
+def test_byte_tokens_can_use_the_full_vocabulary():
+    model = st.Transformer(sequence.TransformerConfig(256, 8, 2), members=2)
+    tokens = torch.tensor([[[255, 0]], [[0, 255]]], dtype=torch.uint8)
+    torch.testing.assert_close(model(tokens), model(tokens.long()))

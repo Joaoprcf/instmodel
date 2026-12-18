@@ -74,28 +74,28 @@ class TransformerConfig:
             object.__setattr__(self, "features", SegmentFeatures(**self.features))
         object.__setattr__(self, "ff_width", self.ff_width or self.width)
         object.__setattr__(self, "kv_heads", self.kv_heads or self.heads)
-        if self.vocab_size < 1 or self.width < 1 or self.layers < 1 or self.loops < 1:
-            raise ValueError("vocab_size, width, layers and loops must be positive")
+        for name in ("vocab_size", "width", "heads", "kv_heads", "layers", "loops", "ff_width", "max_positions",
+                     "output_size", "attention_window"):
+            size = getattr(self, name)
+            if size is None and name in ("output_size", "attention_window"):
+                continue
+            if isinstance(size, np.integer):
+                size = int(size)
+                object.__setattr__(self, name, size)
+            if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+                raise ValueError(f"{name} must be a positive integer")
         if self.width % self.heads or self.heads % self.kv_heads:
             raise ValueError("width must divide into heads, and heads into kv_heads")
-        if self.lora < 0 or self.max_positions < 1 or self.ff_width < 1:
-            raise ValueError("lora, max_positions and ff_width must be valid sizes")
-        if self.features is not None and max(self.features.members + self.features.openers) >= self.vocab_size:
+        if self.lora < 0:
+            raise ValueError("lora must be nonnegative")
+        if self.features is not None and any(
+            not 0 <= t < self.vocab_size for t in self.features.members + self.features.openers
+        ):
             raise ValueError("segment feature tokens must be vocabulary ids")
-        if self.output_size is not None:
-            if isinstance(self.output_size, bool) or not isinstance(self.output_size, int) or self.output_size < 1:
-                raise ValueError("output_size must be a positive integer")
-            if self.tied:
-                raise ValueError("output_size requires tied=False")
-        if self.attention_window is not None:
-            if (
-                isinstance(self.attention_window, bool)
-                or not isinstance(self.attention_window, int)
-                or self.attention_window < 1
-            ):
-                raise ValueError("attention_window must be a positive integer")
-            if self.attention_window > self.max_positions:
-                raise ValueError("attention_window cannot exceed max_positions")
+        if self.output_size is not None and self.tied:
+            raise ValueError("output_size requires tied=False")
+        if self.attention_window is not None and self.attention_window > self.max_positions:
+            raise ValueError("attention_window cannot exceed max_positions")
 
     @property
     def readout_size(self):
@@ -257,6 +257,10 @@ def export_step_model(
     """
     check_parameters(config, parameters)
     c, p, d = config, parameters, config.width
+    if not isinstance(rolling, bool):
+        raise ValueError("rolling must be a boolean")
+    if not isinstance(continuous_input, bool):
+        raise ValueError("continuous_input must be a boolean")
     if continuous_input:
         if c.features is not None:
             raise ValueError("continuous_input requires a model without token segment features")
@@ -365,6 +369,8 @@ def export_step_model(
         )
     if output_names is not None:
         names = list(output_names)
+        if isinstance(output_names, str) or not all(isinstance(name, str) for name in names):
+            raise ValueError("output_names must be a sequence of strings")
         if len(names) != c.readout_size:
             raise ValueError("output_names length differs from output size")
         seq["output_names"] = names

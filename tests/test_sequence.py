@@ -1,5 +1,6 @@
 import copy
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -10,6 +11,7 @@ from instmodel.instruction_model import concatenate_instruction_models, instruct
 FEATURES = sequence.SegmentFeatures(members=range(10), openers=[11], rows=6)
 CONFIGS = {
     "plain": dict(vocab_size=14, width=8, heads=2),
+    "custom": dict(vocab_size=3, width=8, heads=2, layers=1, tied=False, output_size=5),
     "features": dict(vocab_size=14, width=8, heads=2, features=FEATURES),
     "grouped": dict(vocab_size=14, width=12, heads=4, kv_heads=2, ff_width=10, features=FEATURES),
     "untied": dict(vocab_size=14, width=8, heads=4, kv_heads=1, tied=False, layers=1),
@@ -357,3 +359,116 @@ def test_sliding_window_and_rolling_kv_cache():
     for bad_w in (0, -2, True, 200):
         with pytest.raises(ValueError, match="attention_window"):
             sequence.TransformerConfig(vocab_size=8, width=8, heads=2, max_positions=16, attention_window=bad_w)
+
+
+def check_rolling_features(model, features, outputs):
+    """Replay each member's JSON with a cache just large enough for its window."""
+    config = replace(model.config, max_positions=model.config.attention_window)
+    for member in range(model.members):
+        exported = sequence.export_step_model(config, model.member_parameters(member), continuous_input=True, rolling=True)
+        session = sequence.SequenceSession(json.loads(json.dumps(exported)), sequences=features.shape[1])
+        first = session.step_features(features[member, :, 0])
+        rest = session.run_features(features[member, :, 1:])
+        np.testing.assert_allclose(np.concatenate((first[:, None], rest), axis=1), outputs[member], atol=2e-5)
+
+
+def check_rolling_generation(backend, logits_of, **options):
+    """Compare greedy decoding through multiple cache wraps to full-prefix training forwards."""
+    config = sequence.TransformerConfig(**CONFIGS["looped"], attention_window=3, kv_heads=1)
+    model = backend.Transformer(config, **options).load_parameters(randomized(config))
+    exported = sequence.export_step_model(replace(config, max_positions=4), model.member_parameters(), rolling=True)
+    session = sequence.SequenceSession(json.loads(json.dumps(exported)), sequences=2)
+    tokens = np.array([[11, 1, 2], [12, 4, 11]])
+    stepped = session.run(tokens)[:, -1]
+    for _ in range(10):
+        expected = logits_of(model, tokens[None])[0, :, -1]
+        np.testing.assert_allclose(stepped, expected, atol=2e-5)
+        next_ids = stepped.argmax(-1)
+        np.testing.assert_array_equal(next_ids, expected.argmax(-1))
+        tokens = np.column_stack((tokens, next_ids))
+        stepped = session.step(next_ids)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_validation_rejects_broadcasting_and_nonfinite_outputs(dense):
+    cfg = sequence.TransformerConfig(1, 4, 1, layers=1, tied=False, output_size=1)
+    model = sequence.export_step_model(cfg, randomized(cfg), continuous_input=dense)
+    if dense:
+        sequence.add_validation_feature_sequences(model, [[[1.0], [1.0]]])
+        case, key = model["validation_feature_sequences"][0], "outputs"
+    else:
+        sequence.add_validation_sequences(model, [[0, 0]])
+        case, key = model["validation_sequences"][0], "logits"
+    expected = case[key]
+    assert sequence.validate_sequence_model(model) == 0
+    for malformed in (expected[:1], [[np.nan], [1.0]]):
+        case[key] = malformed
+        with pytest.raises(AssertionError, match="validation"):
+            sequence.validate_sequence_model(model)
+    case[key] = expected
+    model["bias"][-1][0] = np.nan
+    with pytest.raises(AssertionError, match="non-finite"):
+        sequence.validate_sequence_model(model)
+    with pytest.raises(ValueError, match="non-finite"):
+        if dense:
+            sequence.add_validation_feature_sequences(model, [[[1.0]]])
+        else:
+            sequence.add_validation_sequences(model, [[0]])
+
+
+def test_validation_argmax_only_for_token_predictions():
+    for output_size in (None, 2):
+        cfg = sequence.TransformerConfig(2, 4, 1, layers=1, tied=False, output_size=output_size)
+        params = sequence.init_parameters(cfg)
+        params["readout"].fill(0)
+        model = sequence.export_step_model(cfg, params)
+        sequence.add_validation_sequences(model, [[1]])
+        model["validation_sequences"][0]["logits"][0][1] = 1e-6
+        if output_size is None:
+            with pytest.raises(AssertionError, match="validation logits"):
+                sequence.validate_sequence_model(model)
+        else:
+            assert sequence.validate_sequence_model(model) == pytest.approx(1e-6)
+
+
+def test_validation_inputs_must_round_trip():
+    cfg = sequence.TransformerConfig(2, 4, 1)
+    params = sequence.init_parameters(cfg)
+    tokens = sequence.export_step_model(cfg, params)
+    features = sequence.export_step_model(cfg, params, continuous_input=True)
+    for bad in ([], [0.7]):
+        with pytest.raises(ValueError, match="validation"):
+            sequence.add_validation_sequences(tokens, [bad])
+    for bad in (np.empty((0, 2)), [[0, np.inf]]):
+        with pytest.raises(ValueError, match="validation"):
+            sequence.add_validation_feature_sequences(features, [bad])
+
+
+def test_overflow_preserves_state_and_wrong_batch_is_rejected():
+    cfg = sequence.TransformerConfig(**CONFIGS["features"], max_positions=2)
+    model = sequence.export_step_model(cfg, randomized(cfg))
+    session = sequence.SequenceSession(model)
+    session.step([1])
+    with pytest.raises(ValueError, match="tokens shape"):
+        session.run([[2], [3]])
+    with pytest.raises(ValueError, match="max_positions"):
+        session.run([2, 3])
+    assert session.state["position"] == 1
+    session.step([2])
+    with pytest.raises(ValueError, match="max_positions"):
+        session.step([3])
+    assert session.state["scanners"][0]["index"].tolist() == [2]
+    assert session.run([]).shape == (1, 0, cfg.readout_size)
+
+
+def test_export_rejects_invalid_sequence_metadata():
+    cfg = sequence.TransformerConfig(2, 4, 1)
+    params = sequence.init_parameters(cfg)
+    for bad in (dict(rolling="false"), dict(continuous_input=1), dict(output_names=["a", 2]), dict(output_names="ab")):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            sequence.export_step_model(cfg, params, **bad)
+    for bad in (dict(max_positions=True), dict(max_positions=2.5), dict(heads=0), dict(kv_heads=-1),
+                dict(vocab_size=True), dict(output_size=False, tied=False), dict(output_size=0, tied=False),
+                dict(features=sequence.SegmentFeatures([-1]))):
+        with pytest.raises(ValueError):
+            replace(cfg, **bad)

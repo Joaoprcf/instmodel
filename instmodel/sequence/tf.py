@@ -102,12 +102,14 @@ class Transformer(tf.Module):
         return y if bias is None else y + tf.cast(bias, self.compute)[:, None]
 
     def __call__(self, tokens):
-        """Logits ``[members, batch, time, vocab]`` (float32) for integer ``tokens[members, batch, time]``."""
+        """Outputs ``[members, batch, time, readout]`` (float32) for integer ``tokens[members, batch, time]``."""
         c, p = self.config, self._parameters
         tokens = tf.cast(tokens, tf.int64)
+        if tokens.shape.rank != 3 or tokens.shape[0] != self.members:
+            raise ValueError("expected tokens[members, batch, time]")
         k, b, t = tokens.shape
-        if t > c.max_positions:
-            raise ValueError("sequence exceeds max_positions")
+        if not 1 <= t <= c.max_positions:
+            raise ValueError("sequence length must be in [1, max_positions]")
         # XLA's GPU attention ran about a third slower at length 111 than at 112. Positions only see
         # earlier ones, so trailing padding leaves the real logits unchanged.
         tokens = tf.pad(tokens, ((0, 0), (0, 0), (0, -t % ALIGN)))
@@ -123,26 +125,33 @@ class Transformer(tf.Module):
         if c.features is not None:
             raise ValueError("dense features require a model without token segment features")
         features = tf.convert_to_tensor(features)
-        if features.shape.rank != 4 or features.shape[0] != self.members or features.shape[-1] != c.vocab_size:
+        shape = (self.members, None, None, c.vocab_size)
+        if not features.shape.is_compatible_with(shape):
             raise ValueError("expected features[members, batch, time, vocab_size]")
         if not features.dtype.is_floating:
             raise ValueError("dense features must be floating point")
+        features = tf.ensure_shape(features, shape)
         k, b, t, channels = features.shape
-        if not 1 <= t <= c.max_positions:
+        if b is None:
+            b = tf.shape(features)[1]
+        if t is None:
+            t = tf.shape(features)[2]
+            tf.debugging.assert_positive(t)
+            tf.debugging.assert_less_equal(t, c.max_positions)
+        elif not 1 <= t <= c.max_positions:
             raise ValueError("feature sequence length outside configured positions")
         pad_t = -t % ALIGN
-        if pad_t:
-            features = tf.pad(features, ((0, 0), (0, 0), (0, pad_t), (0, 0)))
+        features = tf.pad(features, ((0, 0), (0, 0), (0, pad_t), (0, 0)))
         flat = tf.reshape(tf.cast(features, tf.float32), (k, b * (t + pad_t), channels))
         x = tf.cast(self._dense(flat, p["embedding"]), tf.float32)
         return self._layers(x, k, b, t + pad_t)[:, :, :t]
 
     def _layers(self, x, k, b, t):
         c, p = self.config, self._parameters
-        idx = np.arange(t)
+        idx = tf.range(t)
         diff = idx[:, None] - idx[None, :]
         allowed = (diff >= 0) if c.attention_window is None else ((diff >= 0) & (diff < c.attention_window))
-        mask = tf.constant(np.where(allowed, 0.0, -np.inf).astype(np.float32))
+        mask = tf.where(allowed, 0.0, -math.inf)
         source = x
         for step in range(c.loops):
             if step and c.inject:
@@ -193,6 +202,65 @@ class Transformer(tf.Module):
         for (_, p), (_, q) in zip(single.named_parameters(), self.named_parameters()):
             p.assign(q[member:member + 1])
         return single
+
+
+class CrossAttentionPool(tf.keras.layers.Layer):
+    """Pool values with a learned query/key projection and optional pairwise score priors.
+
+    Inputs have shape [batch, items, channels]. The bias and boolean allowed mask
+    broadcast to [batch, queries, keys]. Rows with no allowed keys return zero context.
+    """
+
+    def __init__(self, query_features, key_features, width):
+        super().__init__()
+        self.query = tf.keras.layers.Dense(width, activation="tanh")
+        self.key = tf.keras.layers.Dense(width, activation="tanh")
+        self.query.build((None, query_features))
+        self.key.build((None, key_features))
+        self.scale = width ** -0.5
+
+    def call(self, queries, keys, values, bias=None, allowed=None):
+        q, k = self.query(queries), self.key(keys)
+        logits = tf.matmul(q, k, transpose_b=True) * self.scale
+        if bias is not None:
+            logits = logits + tf.cast(bias, logits.dtype)
+        if allowed is not None:
+            # A finite floor keeps softmax and its gradient defined for fully masked rows.
+            logits = tf.where(allowed, logits, logits.dtype.min)
+        weight = tf.nn.softmax(logits, axis=-1)
+        if allowed is not None:
+            weight = tf.where(allowed, weight, 0.)
+        return q, tf.matmul(weight, values)
+
+
+class FullScoreArchive:
+    """Keep the strictly lowest finite full-set score and a host copy of the model variables."""
+
+    def __init__(self):
+        self.score, self.step, self.state = math.inf, None, None
+
+    def consider(self, model, score, step):
+        """Call eagerly after each evaluation on the same dataset. Ties keep the earlier state."""
+        score = float(score)
+        if not math.isfinite(score) or score >= self.score:
+            return False
+        state = [v.numpy() for v in model.variables]
+        if not state:
+            raise ValueError("build the model before archiving its variables")
+        self.state, self.score, self.step = state, score, step
+        return True
+
+    def restore(self, model):
+        if self.state is None:
+            raise ValueError("archive has no finite checkpoint")
+        variables = model.variables
+        if len(variables) != len(self.state) or any(
+            v.shape != value.shape or tf.as_dtype(v.dtype) != value.dtype for v, value in zip(variables, self.state)
+        ):
+            raise ValueError("model variables do not match the archived checkpoint")
+        for variable, value in zip(variables, self.state):
+            variable.assign(value)
+        return model
 
 
 def batch_targets(tokens, groups):
