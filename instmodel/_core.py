@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 from scipy.stats import kendalltau
 
-from .instruction_model import instruction_model_inference
+from .instruction_model import instruction_model_inference, parse_feature_size
 
 NO_BATCH_NORM = 0
 INPLACE = 1
@@ -32,8 +32,9 @@ def _new_buffer(ms, size):
     return len(ms["buffer_sizes"]) - 1
 
 
-def _target(ms, src, in_place):
-    if in_place:
+def _target(ms, src, in_place, weights_visited=None):
+    can_inplace = True if weights_visited is None else weights_visited.get("_can_inplace", True)
+    if in_place and can_inplace:
         return src
     out = _new_buffer(ms, ms["buffer_sizes"][src])
     ms["instructions"].append({"type": "COPY", "input": src, "output": out, "internal_index": 0})
@@ -45,10 +46,14 @@ def _const(value):
     arr = np.asarray(value, dtype=np.float32)
     if arr.ndim == 0 or (arr.ndim == 1 and arr.size == 1):
         return True, float(arr.flat[0]), None
+    if arr.ndim != 1:
+        raise ValueError(f"Constant must be a scalar or 1D vector, got shape {arr.shape}.")
     return False, None, arr
 
 
 def _const_param(ms, is_scalar, scalar, vector, size):
+    if not is_scalar and len(vector) != size:
+        raise ValueError(f"Constant vector length {len(vector)} does not match buffer size {size}.")
     ms["parameters"].append([scalar] * size if is_scalar else vector.tolist())
     return len(ms["parameters"]) - 1
 
@@ -158,7 +163,7 @@ class ActivationComputation(_Op):
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         _expect_one(input_indices, "ActivationComputation expects exactly one input.")
-        target = _target(model_structure, input_indices[0], self.in_place)
+        target = _target(model_structure, input_indices[0], self.in_place, weights_visited)
         model_structure["instructions"].append(
             {"type": "ACTIVATION", "input": target, "activation": self.activation}
         )
@@ -198,6 +203,8 @@ class Dense(_Op):
         _expect_one(inputs, "Dense expects exactly one input in the list.")
         if self.input_size is None:
             self.input_size = inputs[0].os
+        elif inputs[0].os != self.input_size:
+            raise ValueError(f"Dense expected input size {self.input_size}, got {inputs[0].os}.")
 
     def _out_size(self, inputs):
         return self.output_size
@@ -291,14 +298,20 @@ class SingleIdEmbeddings(_Op):
 
     def __init__(self, train_ids, output_dim, internal_input_index=0, name=None):
         super().__init__()
+        if internal_input_index < 0:
+            raise ValueError("SingleIdEmbeddings internal_input_index must be non-negative.")
         self.output_dim = int(output_dim)
         self.default_id = -1
         self.train_ids = list(dict.fromkeys(train_ids))
-        self.internal_input_index = internal_input_index
+        self.internal_input_index = int(internal_input_index)
         self.name = name
 
     def _check(self, inputs):
         _expect_one(inputs, "SingleIdEmbeddings expects exactly one input buffer.")
+        if self.internal_input_index >= inputs[0].os:
+            raise ValueError(
+                f"SingleIdEmbeddings internal_input_index {self.internal_input_index} out of range [0, {inputs[0].os})."
+            )
 
     def _out_size(self, inputs):
         return self.output_dim
@@ -320,12 +333,22 @@ class NormalizationComputation(_Op):
         self.center = center
         self.scale = scale
         self.epsilon = epsilon
+        self.input_size = None
         self.name = name
+
+    def _check(self, inputs):
+        _expect_one(inputs, "NormalizationComputation expects exactly one input.")
+        if self.input_size is None:
+            self.input_size = inputs[0].os
+        elif inputs[0].os != self.input_size:
+            raise ValueError(
+                f"NormalizationComputation expected input size {self.input_size}, got {inputs[0].os}."
+            )
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         gamma, beta, moving_mean, moving_variance = self._bn_stats()
         std = gamma / np.sqrt(moving_variance + self.epsilon)
-        target = _target(model_structure, input_indices[0], self.in_place)
+        target = _target(model_structure, input_indices[0], self.in_place, weights_visited)
         pw = weights_visited["parameters"]
         if id(self) not in pw:
             params = model_structure["parameters"]
@@ -336,6 +359,79 @@ class NormalizationComputation(_Op):
         return target
 
 
+class LayerNorm(_Op):
+    def __init__(self, epsilon=1e-5, name=None):
+        super().__init__()
+        if not np.isfinite(epsilon) or epsilon < 0:
+            raise ValueError(f"LayerNorm epsilon must be finite and non-negative, got {epsilon}.")
+        self.epsilon = float(epsilon)
+        self.input_size = None
+        self.name = name
+
+    def _check(self, inputs):
+        _expect_one(inputs, "LayerNorm expects exactly one input.")
+        if self.input_size is None:
+            self.input_size = inputs[0].os
+        elif inputs[0].os != self.input_size:
+            raise ValueError(f"LayerNorm expected input size {self.input_size}, got {inputs[0].os}.")
+
+    def compile_instructions(self, input_indices, weights_visited, model_structure):
+        _expect_one(input_indices, "LayerNorm.compile_instructions expects one input index.")
+        pw = weights_visited["parameters"]
+        if id(self) not in pw:
+            gain, bias = self._ln_params()
+            params = model_structure["parameters"]
+            pw[id(self)] = (len(params), len(params) + 1)
+            params.append(np.asarray(gain, dtype=np.float32).tolist())
+            params.append(np.asarray(bias, dtype=np.float32).tolist())
+        gain_idx, bias_idx = pw[id(self)]
+        out = _new_buffer(model_structure, self.input_size)
+        model_structure["instructions"].append(
+            {
+                "type": "LAYER_NORM",
+                "input": input_indices[0],
+                "output": out,
+                "gain": gain_idx,
+                "bias": bias_idx,
+                "epsilon": self.epsilon,
+            }
+        )
+        return out
+
+
+class Embedding(_Op):
+    def __init__(self, num_embeddings, dim, internal_input_index=0, name=None):
+        super().__init__()
+        if num_embeddings < 1 or dim < 1:
+            raise ValueError("Embedding requires num_embeddings >= 1 and dim >= 1.")
+        if internal_input_index < 0:
+            raise ValueError("Embedding internal_input_index must be non-negative.")
+        self.num_embeddings = int(num_embeddings)
+        self.dim = int(dim)
+        self.internal_input_index = int(internal_input_index)
+        self.name = name
+
+    def _check(self, inputs):
+        _expect_one(inputs, "Embedding expects exactly one input.")
+        if self.internal_input_index >= inputs[0].os:
+            raise ValueError(
+                f"Embedding internal_input_index {self.internal_input_index} out of range [0, {inputs[0].os})."
+            )
+
+    def _out_size(self, inputs):
+        return self.dim
+
+    def compile_instructions(self, input_indices, weights_visited, model_structure):
+        _expect_one(input_indices, "Embedding.compile_instructions expects one input index.")
+        weights = _register_linear(self, weights_visited, model_structure)
+        out = _new_buffer(model_structure, self.dim)
+        instr = {"type": "EMBEDDING", "input": input_indices[0], "output": out, "weights": weights}
+        if self.internal_input_index:
+            instr["internal_input_index"] = self.internal_input_index
+        model_structure["instructions"].append(instr)
+        return out
+
+
 class _ConstOp(_Op):
     """Elementwise op with one constant operand (scalar broadcast or per-element vector)."""
 
@@ -343,18 +439,23 @@ class _ConstOp(_Op):
 
     def _check(self, inputs):
         _expect_one(inputs, f"{self._label} expects exactly one input.")
+        if not self._is_scalar and len(self._vector) != inputs[0].os:
+            raise ValueError(
+                f"{self._label} vector length {len(self._vector)} does not match input size {inputs[0].os}."
+            )
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         _expect_one(input_indices, f"{self._label} expects exactly one input.")
-        target = _target(model_structure, input_indices[0], self.in_place)
+        size = model_structure["buffer_sizes"][input_indices[0]]
+        target = _target(model_structure, input_indices[0], self.in_place, weights_visited)
         pw = weights_visited["parameters"]
-        if id(self) not in pw:
-            size = model_structure["buffer_sizes"][input_indices[0]]
-            pw[id(self)] = _const_param(
+        cache_key = (id(self), size)
+        if cache_key not in pw:
+            pw[cache_key] = _const_param(
                 model_structure, self._is_scalar, self._scalar_value, self._vector, size
             )
         model_structure["instructions"].append(
-            {"type": self._instr, "input": target, "parameters": pw[id(self)]}
+            {"type": self._instr, "input": target, "parameters": pw[cache_key]}
         )
         return target
 
@@ -406,13 +507,23 @@ class ClipVectorized(_Op):
 
     def _check(self, inputs):
         _expect_one(inputs, "ClipVectorized expects exactly one input.")
+        size = inputs[0].os
+        if self._has_min and not self._min_is_scalar and len(self.clip_min_vector) != size:
+            raise ValueError(
+                f"ClipVectorized clip_min length {len(self.clip_min_vector)} does not match input size {size}."
+            )
+        if self._has_max and not self._max_is_scalar and len(self.clip_max_vector) != size:
+            raise ValueError(
+                f"ClipVectorized clip_max length {len(self.clip_max_vector)} does not match input size {size}."
+            )
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         _expect_one(input_indices, "ClipVectorized expects exactly one input.")
-        target = _target(model_structure, input_indices[0], self.in_place)
+        size = model_structure["buffer_sizes"][input_indices[0]]
+        target = _target(model_structure, input_indices[0], self.in_place, weights_visited)
         pw = weights_visited["parameters"]
-        if id(self) not in pw:
-            size = model_structure["buffer_sizes"][input_indices[0]]
+        cache_key = (id(self), size)
+        if cache_key not in pw:
             cached = {}
             if self._has_min:
                 cached["min"] = _const_param(
@@ -422,9 +533,9 @@ class ClipVectorized(_Op):
                 cached["max"] = _const_param(
                     model_structure, self._max_is_scalar, self._max_scalar, self.clip_max_vector, size
                 )
-            pw[id(self)] = cached
+            pw[cache_key] = cached
         instr = {"type": "CLIP_ELEMENTWISE", "input": target}
-        for bound, p in pw[id(self)].items():
+        for bound, p in pw[cache_key].items():
             instr[f"parameters_{bound}"] = p
         model_structure["instructions"].append(instr)
         return target
@@ -444,6 +555,10 @@ class Attention(_Op):
             raise ValueError("Attention expects two inputs: [target, key]")
         if self.a is None:
             self.a, self.b = inputs[0].os, inputs[1].os
+        elif (inputs[0].os, inputs[1].os) != (self.a, self.b):
+            raise ValueError(
+                f"Attention expected input sizes ({self.a}, {self.b}), got ({inputs[0].os}, {inputs[1].os})."
+            )
 
     def _out_size(self, inputs):
         return self.a
@@ -546,10 +661,44 @@ class AddHeads(_Heads):
     _label, _instr = "AddHeads", "ADD_BUFFER_HEADS"
 
 
+def _count_consumer_edges(output_buffer, stop_ids):
+    edges = {}
+    visited = {id(output_buffer)}
+    stack = [output_buffer]
+    while stack:
+        node = stack.pop()
+        if id(node) in stop_ids:
+            continue
+        for inp in node.inputs:
+            inp_id = id(inp)
+            edges[inp_id] = edges.get(inp_id, 0) + 1
+            if inp_id not in visited:
+                visited.add(inp_id)
+                stack.append(inp)
+    return edges
+
+
 class ModelGraph(ComputationOp):
+    _concatenate = None  # each backend sets its Concatenate op
+
     def __init__(self, input_buffers, output_buffer):
         super().__init__()
         self.input_buffers = as_list(input_buffers)
+        self.output_slices = None
+        if isinstance(output_buffer, dict):
+            if not output_buffer:
+                raise ValueError("output_buffer dict must not be empty.")
+            slices, heads, offset = {}, [], 0
+            for head_name, buf in output_buffer.items():
+                if not isinstance(head_name, str) or not head_name:
+                    raise ValueError(f"Output head name must be a non-empty string, got {head_name!r}.")
+                if not isinstance(buf, DataBuffer):
+                    raise TypeError(f"Output head {head_name!r} must be a DataBuffer, got {type(buf).__name__}.")
+                slices[head_name] = [offset, buf.os]
+                offset += buf.os
+                heads.append(buf)
+            self.output_slices = slices
+            output_buffer = heads[0] if len(heads) == 1 else self._concatenate()(heads)
         self.output_buffer = output_buffer
 
     @property
@@ -557,21 +706,46 @@ class ModelGraph(ComputationOp):
         return self.output_buffer.os
 
     def _emit(self, visited, weights_visited, ms, nested):
-        def visit(buffer):
-            idx = visited.get(id(buffer))
-            if idx is not None:
-                return idx
-            if buffer.op is not None:
-                input_idx = [visit(inp) for inp in buffer.inputs]
-                idx = buffer.op.compile_instructions(input_idx, weights_visited, ms)
-            elif nested and isinstance(buffer, InputBuffer):
-                raise ValueError(f"{buffer} is not an input of the nested ModelGraph.")
-            else:
-                idx = _new_buffer(ms, buffer.os)
-            visited[id(buffer)] = idx
-            return idx
+        input_ids = set(visited.keys())
+        output_id = id(self.output_buffer)
+        consumer_edges = _count_consumer_edges(self.output_buffer, input_ids)
 
-        return visit(self.output_buffer)
+        stack = [(self.output_buffer, False)]
+        while stack:
+            buf, ready = stack.pop()
+            bid = id(buf)
+            if bid in visited:
+                continue
+            if ready:
+                input_idx = [visited[id(inp)] for inp in buf.inputs]
+                can_inplace = (
+                    len(buf.inputs) == 1
+                    and consumer_edges.get(id(buf.inputs[0]), 0) == 1
+                    and id(buf.inputs[0]) not in input_ids
+                    and not isinstance(buf.inputs[0], InputBuffer)
+                    and bid != output_id
+                )
+                prev = weights_visited.get("_can_inplace")
+                weights_visited["_can_inplace"] = can_inplace
+                try:
+                    idx = buf.op.compile_instructions(input_idx, weights_visited, ms)
+                finally:
+                    if prev is None:
+                        weights_visited.pop("_can_inplace", None)
+                    else:
+                        weights_visited["_can_inplace"] = prev
+                visited[bid] = idx
+            elif buf.op is None:
+                if nested and isinstance(buf, InputBuffer):
+                    raise ValueError(f"{buf} is not an input of the nested ModelGraph.")
+                visited[bid] = _new_buffer(ms, buf.os)
+            else:
+                stack.append((buf, True))
+                for inp in reversed(buf.inputs):
+                    if id(inp) not in visited:
+                        stack.append((inp, False))
+
+        return visited[output_id]
 
     def compile_instructions(self, input_indices, weights_visited, model_structure):
         visited = {}
@@ -581,7 +755,6 @@ class ModelGraph(ComputationOp):
 
     def create_instruction_model(self, features=None, weights_visited=None):
         ms = {
-            "features": features or [],
             "buffer_sizes": [],
             "instructions": [],
             "maps": [],
@@ -595,7 +768,19 @@ class ModelGraph(ComputationOp):
         for buffer in self.input_buffers:
             if id(buffer) not in visited:
                 visited[id(buffer)] = _new_buffer(ms, buffer.os)
-        self._emit(visited, weights_visited, ms, nested=False)
+        feature_size = sum(ms["buffer_sizes"][i] for i in visited.values())
+        ms["feature_size"] = feature_size
+        if features:
+            parsed = parse_feature_size(features)
+            if parsed != feature_size:
+                raise ValueError(f"features declare width {parsed}, expected feature_size {feature_size}.")
+            ms["features"] = list(features)
+        out_idx = self._emit(visited, weights_visited, ms, nested=False)
+        if out_idx != len(ms["buffer_sizes"]) - 1 or not ms["instructions"]:
+            copied = _new_buffer(ms, ms["buffer_sizes"][out_idx])
+            ms["instructions"].append({"type": "COPY", "input": out_idx, "output": copied, "internal_index": 0})
+        if self.output_slices is not None:
+            ms["output_slices"] = {k: list(v) for k, v in self.output_slices.items()}
         return ms
 
 

@@ -3,6 +3,7 @@
     "feature1",
     "feature2"
   ],
+  "feature_size": 2,
   "buffer_sizes": [
     1,
     1,

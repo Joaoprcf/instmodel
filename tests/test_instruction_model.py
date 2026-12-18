@@ -133,3 +133,153 @@ def test_convert_to_serializable():
     out = convert_to_serializable({"w": np.array([[1.5, 2.0]], dtype=np.float32), "i": [np.int64(3)], "s": "x"})
     assert out == {"w": [[1.5, 2.0]], "i": [3], "s": "x"}
     assert isinstance(convert_to_serializable(np.float32(0.1)), Decimal)
+
+
+def test_parse_feature_size_and_generate_features_requires_features(tmp_path):
+    import json
+    from instmodel.instruction_model import parse_feature_size
+
+    assert parse_feature_size(["a", "b[3]", "c"]) == 5
+    for bad in ["f[]", "f[[5]]", "f[5", "f[abc]", "f[0]", "[3]", "a]b[3]", "f]", "f[+2]", "f[ 2]"]:
+        with pytest.raises(ValueError, match="Invalid feature format"):
+            parse_feature_size([bad])
+
+    df = pd.DataFrame({"a": [1.0], "b": [2.0]})
+    no_features = {k: v for k, v in DENSE.items() if k != "features"}
+    no_features["feature_size"] = 2
+    p1 = tmp_path / "no_feat.json"
+    p1.write_text(json.dumps(no_features))
+    with pytest.raises(ValueError, match="features"):
+        generate_features(str(p1), df, ["out"])
+
+    empty_features = dict(DENSE, features=[])
+    p2 = tmp_path / "empty_feat.json"
+    p2.write_text(json.dumps(empty_features))
+    with pytest.raises(ValueError, match="features"):
+        generate_features(str(p2), df, ["out"])
+
+
+def test_map_transform_golden_rounding_and_fp32_parity():
+    model = {
+        "feature_size": 1,
+        "buffer_sizes": [1, 2],
+        "instructions": [
+            {
+                "type": "MAP_TRANSFORM",
+                "input": 0,
+                "output": 1,
+                "internal_input_index": 0,
+                "internal_output_index": 0,
+                "map": 0,
+                "size": 2,
+                "default": [-9.0, -9.0],
+            }
+        ],
+        "weights": [],
+        "bias": [],
+        "parameters": [],
+        "maps": [{"0": [10.0, 0.0], "1": [11.0, 1.0], "2": [12.0, 2.0]}],
+    }
+    golden = np.array(
+        [[-1.0], [0.0], [0.5], [1.5], [2.5], [np.nan], [np.inf], [-np.inf], [float(2**31)], [-2147483904.0]],
+        dtype=np.float32,
+    )
+    out = instruction_model_inference(model, golden)[-1]
+    assert out.dtype == np.float32
+    expected = np.array(
+        [
+            [-9.0, -9.0],  # -1 -> default
+            [10.0, 0.0],   # 0 -> "0"
+            [10.0, 0.0],   # 0.5 -> round_ties_even = 0 -> "0"
+            [12.0, 2.0],   # 1.5 -> round_ties_even = 2 -> "2"
+            [12.0, 2.0],   # 2.5 -> round_ties_even = 2 -> "2"
+            [-9.0, -9.0],  # NaN -> default (not "0")
+            [-9.0, -9.0],  # +Inf -> default
+            [-9.0, -9.0],  # -Inf -> default
+            [-9.0, -9.0],  # 2^31 out of i32 -> default
+            [-9.0, -9.0],  # < -2^31 out of i32 -> default
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(out, expected)
+
+    # FP64 input must be cast to float32 at entry (identical to float32 input).
+    x64 = np.array([[1.0 + 1e-10, 2.0 - 1e-10]], dtype=np.float64)
+    bufs64 = instruction_model_inference(DENSE, x64)
+    bufs32 = instruction_model_inference(DENSE, x64.astype(np.float32))
+    assert all(b.dtype == np.float32 for b in bufs64)
+    np.testing.assert_array_equal(bufs64[-1], bufs32[-1])
+
+    # Validation rejects mismatched default / entry lengths and non-finite EMBEDDING ids.
+    bad_default = copy.deepcopy(model)
+    bad_default["instructions"][0]["default"] = [0.0]
+    with pytest.raises(ValueError, match="default length"):
+        instruction_model_inference(bad_default, np.zeros((1, 1), dtype=np.float32))
+    bad_entry = copy.deepcopy(model)
+    bad_entry["maps"][0]["0"] = [1.0]
+    with pytest.raises(ValueError, match="length differs"):
+        instruction_model_inference(bad_entry, np.zeros((1, 1), dtype=np.float32))
+
+    emb_model = {
+        "feature_size": 1,
+        "buffer_sizes": [1, 2],
+        "instructions": [{"type": "EMBEDDING", "input": 0, "output": 1, "weights": 0}],
+        "weights": [[[1.0, 2.0], [3.0, 4.0]]],
+        "bias": [[0.0, 0.0]],
+        "parameters": [],
+        "maps": [],
+    }
+    for bad_id in (np.nan, np.inf, -np.inf, -1.0, 2.0):
+        with pytest.raises(ValueError, match="EMBEDDING id"):
+            instruction_model_inference(emb_model, np.array([[bad_id]], dtype=np.float32))
+
+
+def test_output_slice_concatenation_and_model_bundle(tmp_path):
+    from instmodel import BUNDLE_FORMAT, load_bundle, save_bundle
+    from instmodel.instruction_model import output_slice
+
+    m1 = {
+        "feature_size": 2,
+        "buffer_sizes": [2, 3],
+        "instructions": [{"type": "DOT", "input": 0, "output": 1, "weights": 0}],
+        "weights": [[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]],
+        "bias": [[0.0, 0.0, 0.0]],
+        "parameters": [],
+        "maps": [],
+        "output_slices": {"first": [0, 2], "sum": [2, 1]},
+    }
+    out = instruction_model_inference(m1, np.array([[2.0, 5.0]], dtype=np.float32))[-1]
+    np.testing.assert_array_equal(output_slice(m1, out, "first"), [[2.0, 5.0]])
+    np.testing.assert_array_equal(output_slice(m1, out, "sum"), [[7.0]])
+    with pytest.raises(KeyError):
+        output_slice(m1, out, "missing")
+
+    # Concatenating models without "features" preserves feature_size and trailing output_slices.
+    m0 = {
+        "feature_size": 2,
+        "buffer_sizes": [2, 2],
+        "instructions": [{"type": "COPY", "input": 0, "output": 1, "internal_index": 0}],
+        "weights": [],
+        "bias": [],
+        "parameters": [],
+        "maps": [],
+    }
+    chained = concatenate_instruction_models([m0, m1])
+    assert "features" not in chained and chained["feature_size"] == 2
+    assert chained["output_slices"] == {"first": [0, 2], "sum": [2, 1]}
+
+    bundle_path = tmp_path / "pack.json"
+    saved = save_bundle(bundle_path, {"enc": m0, "head": m1}, metadata={"version": 1})
+    assert saved["format"] == BUNDLE_FORMAT
+    loaded = load_bundle(bundle_path)
+    assert loaded == saved
+    assert loaded["metadata"] == {"version": 1}
+
+    with pytest.raises(ValueError, match="non-empty"):
+        save_bundle(tmp_path / "empty.json", {})
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text('{"format": "wrong", "models": {"a": {}}}')
+    with pytest.raises(ValueError, match="Unsupported bundle format"):
+        load_bundle(bad_path)
+    with pytest.raises(ValueError, match="Bundle not found"):
+        load_bundle(tmp_path / "nope.json")

@@ -73,11 +73,13 @@ class OneHotDenseEncoderTorch(nn.Module):
         self.dense = nn.Linear(self.depth, output_dim, bias=False)
 
     def forward(self, raw_ids: torch.Tensor) -> torch.Tensor:
-        int_ids = torch.round(raw_ids).long().reshape(-1)
+        rounded = torch.round(raw_ids)
+        valid = torch.isfinite(rounded) & (rounded >= -2147483648.0) & (rounded < 2147483648.0)
+        int_ids = torch.where(valid, rounded, torch.zeros_like(rounded)).long()
         bucket_idx = torch.full_like(int_ids, self.oov_bucket)
         for id_, bucket in self._id_to_bucket.items():
             bucket_idx = torch.where(
-                int_ids == id_,
+                valid & (int_ids == id_),
                 torch.tensor(bucket, dtype=torch.long, device=int_ids.device),
                 bucket_idx,
             )
@@ -103,9 +105,9 @@ class MultiOneHotDenseEncoderTorch(nn.Module):
         self.added_buffer_size = sum(output_dims) - len(feature_indexes)
 
     def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
-        keep = [i for i in range(int(input_tensor.shape[1])) if i not in self.feature_indexes]
-        encoded = [enc(input_tensor[:, i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
-        return torch.cat([input_tensor[:, keep]] + encoded, dim=-1)
+        keep = [i for i in range(int(input_tensor.shape[-1])) if i not in self.feature_indexes]
+        encoded = [enc(input_tensor[..., i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
+        return torch.cat([input_tensor[..., keep]] + encoded, dim=-1)
 
 
 class DataBuffer(_core.DataBuffer):
@@ -184,7 +186,7 @@ class Dense(_core.Dense, ComputationOp):
 
 class CopyMaskedComputation(_core.CopyMaskedComputation, ComputationOp):
     def forward_op(self, x):
-        return x[:, self.indexes]
+        return x[..., self.indexes]
 
 
 DataBuffer._copy_masked = CopyMaskedComputation
@@ -232,7 +234,38 @@ class SingleIdEmbeddings(_core.SingleIdEmbeddings, ComputationOp):
         return self.layer
 
     def forward_op(self, x):
-        return self.layer(x)
+        return self.layer(x[..., self.internal_input_index])
+
+
+class LayerNorm(_core.LayerNorm, ComputationOp):
+    def _build(self, inputs):
+        if self.torch_module is None:
+            self.torch_module = nn.LayerNorm(self.input_size, eps=self.epsilon)
+        return super()._build(inputs)
+
+    def _module(self):
+        return self.torch_module
+
+    def forward_op(self, x):
+        return self.torch_module(x)
+
+    def _ln_params(self):
+        return self._to_numpy(self.torch_module.weight), self._to_numpy(self.torch_module.bias)
+
+
+class Embedding(_core.Embedding, ComputationOp):
+    def __init__(self, num_embeddings: int, dim: int, internal_input_index: int = 0, name: Optional[str] = None):
+        super().__init__(num_embeddings, dim, internal_input_index, name)
+        self.torch_module = nn.Embedding(self.num_embeddings, self.dim)
+
+    def _module(self):
+        return self.torch_module
+
+    def _linear_params(self):
+        return self._to_numpy(self.torch_module.weight), None
+
+    def forward_op(self, x):
+        return self.torch_module(torch.round(x[..., self.internal_input_index]).long())
 
 
 class NormalizationComputation(_core.NormalizationComputation, ComputationOp):
@@ -319,12 +352,12 @@ class Multiply(_core.Multiply, ComputationOp):
 
 class MultiplyHeads(_core.MultiplyHeads, ComputationOp):
     def forward_op(self, data, heads):
-        return data * torch.repeat_interleave(heads, self.head_dim, dim=-1)
+        return data * torch.repeat_interleave(heads, data.shape[-1] // heads.shape[-1], dim=-1)
 
 
 class AddHeads(_core.AddHeads, ComputationOp):
     def forward_op(self, data, heads):
-        return data + torch.repeat_interleave(heads, self.head_dim, dim=-1)
+        return data + torch.repeat_interleave(heads, data.shape[-1] // heads.shape[-1], dim=-1)
 
 
 class _InternalModule(nn.Module):
@@ -336,26 +369,54 @@ class _InternalModule(nn.Module):
         self._output_buffer = output_buffer
         self._topo_order = []
         self._modules_dict = nn.ModuleDict()
-        self._build_topo(output_buffer, set())
+        self._op_keys = {}
+        self._type_counts = {}
+        self._build_topo(output_buffer)
 
-    def _build_topo(self, buffer, visited):
-        if id(buffer) in visited:
-            return
-        visited.add(id(buffer))
-        if isinstance(buffer, InputBuffer):
-            return
-        for inp in buffer.inputs:
-            self._build_topo(inp, visited)
-        if buffer.op is not None:
-            self._topo_order.append(buffer)
-            self._register_op_modules(buffer.op)
+    def _build_topo(self, output_buffer):
+        visited = set()
+        stack = [(output_buffer, False)]
+        while stack:
+            buffer, ready = stack.pop()
+            bid = id(buffer)
+            if bid in visited:
+                continue
+            if ready:
+                visited.add(bid)
+                if buffer.op is not None:
+                    self._topo_order.append(buffer)
+                    self._register_op_modules(buffer.op)
+            elif isinstance(buffer, InputBuffer):
+                visited.add(bid)
+            else:
+                stack.append((buffer, True))
+                for inp in reversed(buffer.inputs):
+                    if id(inp) not in visited:
+                        stack.append((inp, False))
 
     def _register_op_modules(self, op):
-        op_id = str(id(op))
-        if op_id not in self._modules_dict and isinstance(op, ComputationOp):
-            module = op._module()
-            if module is not None:
-                self._modules_dict[op_id] = module
+        if id(op) in self._op_keys or not isinstance(op, ComputationOp):
+            return
+        module = op._module()
+        if module is None:
+            return
+        name = getattr(op, "name", None)
+        if name:
+            if "." in name:
+                raise ValueError(f"Op name {name!r} cannot contain '.'.")
+            if name in self._modules_dict:
+                raise ValueError(f"Duplicate op name {name!r} across distinct ops.")
+            key = name
+        else:
+            prefix = type(op).__name__.lower()
+            idx = self._type_counts.get(prefix, 0)
+            key = f"{prefix}_{idx}"
+            while key in self._modules_dict:
+                idx += 1
+                key = f"{prefix}_{idx}"
+            self._type_counts[prefix] = idx + 1
+        self._modules_dict[key] = module
+        self._op_keys[id(op)] = key
 
     def forward(self, *inputs):
         tensor_map = {id(buf): x for buf, x in zip(self._input_buffers, inputs)}
@@ -381,13 +442,33 @@ _LOSSES = {
 }
 
 
+def _weighted_loss(loss_fn, pred, target, sample_weight):
+    w = sample_weight.reshape(-1)
+    if isinstance(loss_fn, nn.modules.loss._Loss):
+        prev = loss_fn.reduction
+        loss_fn.reduction = "none"
+        try:
+            per_elem = loss_fn(pred, target)
+        finally:
+            loss_fn.reduction = prev
+    else:
+        per_elem = loss_fn(pred, target)
+        if per_elem.ndim == 0:
+            raise ValueError("sample_weight requires an nn._Loss or a callable returning per-sample losses.")
+    per_sample = per_elem if per_elem.ndim == 1 else per_elem.reshape(per_elem.shape[0], -1).mean(dim=-1)
+    return (per_sample * w).mean()
+
+
 class ModelGraph(_core.ModelGraph, ComputationOp):
     """Graph from input buffers to an output buffer with a Keras-like compile/fit/predict API."""
 
-    def __init__(self, input_buffers, output_buffer: DataBuffer, name=None, device=None):
+    _concatenate = Concatenate
+
+    def __init__(self, input_buffers, output_buffer, name=None, device=None):
         super().__init__(input_buffers, output_buffer)
+        self.name = name
         self._device = device or _default_device()
-        self._torch_module = _InternalModule(self.input_buffers, output_buffer).to(self._device)
+        self._torch_module = _InternalModule(self.input_buffers, self.output_buffer).to(self._device)
         self._optimizer = None
         self._loss_fn = None
         self._compiled_module = None
@@ -404,7 +485,7 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
     def forward_op(self, *input_tensors):
         return self._torch_module(*input_tensors)
 
-    def compile(self, optimizer="adam", loss="mse", lr=0.001, metrics=None, **kwargs):
+    def compile(self, optimizer="adam", loss="mse", lr=0.001, metrics=None, compile=False, **kwargs):
         self._metrics = metrics or []
         if isinstance(optimizer, str):
             opt_cls = _OPTIMIZERS.get(optimizer.lower())
@@ -418,8 +499,8 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
                 raise ValueError(f"Unknown loss: {loss}")
             loss = loss_cls()
         self._loss_fn = loss
-        self._compiled_module = torch.compile(self._torch_module)
-        return self._compiled_module
+        self._compiled_module = torch.compile(self._torch_module) if compile else None
+        return self._active_module()
 
     def _active_module(self):
         return self._torch_module if self._compiled_module is None else self._compiled_module
@@ -431,11 +512,15 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
         return [self._tensor(xi) for xi in x] if isinstance(x, list) else [self._tensor(x)]
 
     def fit(self, x, y, epochs=1, batch_size=32, verbose=1, shuffle=True, sample_weight=None):
-        """Returns the per-epoch mean loss; sample_weight switches the loss to weighted MSE."""
+        """Returns the per-epoch mean loss, weighting samples when ``sample_weight`` is given."""
         module = self._active_module()
         module.train()
         xs = self._tensors(x)
-        y_all = self._tensor(y)
+        y_arr = np.asarray(y)
+        if isinstance(self._loss_fn, nn.CrossEntropyLoss) and y_arr.dtype.kind in ("i", "u"):
+            y_all = torch.tensor(y_arr, dtype=torch.long, device=self._device)
+        else:
+            y_all = self._tensor(y_arr)
         w_all = None if sample_weight is None else self._tensor(sample_weight)
         n_samples = xs[0].shape[0]
         history = []
@@ -454,7 +539,7 @@ class ModelGraph(_core.ModelGraph, ComputationOp):
                 if we is None:
                     loss = self._loss_fn(pred, y_batch)
                 else:
-                    loss = ((pred - y_batch).pow(2).mean(dim=-1) * we[start:end]).mean()
+                    loss = _weighted_loss(self._loss_fn, pred, y_batch, we[start:end])
                 loss.backward()
                 self._optimizer.step()
                 epoch_loss += loss.item()

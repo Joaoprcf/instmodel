@@ -102,6 +102,11 @@ class Transformer(nn.Module):
 
     def _layers(self, x, k, b, t):
         c = self.config
+        attn_mask = None
+        if c.attention_window is not None:
+            idx = torch.arange(t, device=x.device)
+            diff = idx[:, None] - idx[None, :]
+            attn_mask = (diff >= 0) & (diff < c.attention_window)
         source = x
         for step in range(c.loops):
             if step and c.inject:
@@ -109,12 +114,12 @@ class Transformer(nn.Module):
             if c.pass_embed:
                 x = x + self.passes[:, step, None]
             for block in self.blocks:
-                x = self._block(x, block, step, k, b, t)
+                x = self._block(x, block, step, k, b, t, attn_mask)
         readout = self.embedding.transpose(1, 2) if c.tied else self.readout
         logits = torch.baddbmm(self.readout_bias[:, None], self._norm(x, self.norm), readout)
         return logits.float().reshape(k, b, t, -1)
 
-    def _block(self, x, block, step, k, b, t):
+    def _block(self, x, block, step, k, b, t, attn_mask=None):
         c = self.config
         d, head, row = c.width, c.head_dim, step if c.pass_norms else 0
         hidden = self._norm(x, block["norm1"][:, row])
@@ -124,7 +129,10 @@ class Transformer(nn.Module):
         q, kk, v = qkv.split((d, c.kv_heads * head, c.kv_heads * head), -1)
         q = q.reshape(k * b, t, c.heads, head).transpose(1, 2)
         kk, v = (z.reshape(k * b, t, c.kv_heads, head).transpose(1, 2) for z in (kk, v))
-        y = F.scaled_dot_product_attention(q, kk, v, is_causal=True, enable_gqa=True)
+        if attn_mask is None:
+            y = F.scaled_dot_product_attention(q, kk, v, is_causal=True, enable_gqa=True)
+        else:
+            y = F.scaled_dot_product_attention(q, kk, v, attn_mask=attn_mask, is_causal=False, enable_gqa=True)
         x = x + torch.baddbmm(block["out_bias"][:, None], y.transpose(1, 2).reshape(k, b * t, d), block["out"])
         hidden = F.gelu(torch.baddbmm(block["up_bias"][:, None], self._norm(x, block["norm2"][:, row]), block["up"]))
         return x + torch.baddbmm(block["down_bias"][:, None], hidden, block["down"])

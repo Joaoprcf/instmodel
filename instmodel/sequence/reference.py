@@ -33,20 +33,53 @@ class SequenceSession:
         if model.get("format_version") != 2 or "sequence" not in model:
             raise ValueError("not a format-v2 sequence model")
         self.model, self.sequences = model, sequences
+        self._input_size = model["sequence"].get("input_size")
         self._arrays = model_arrays(model)
         self.state = new_state(model, sequences)
 
     def step(self, tokens):
-        """Feeds one token id per sequence and returns next-token logits ``[sequences, vocabulary]``."""
+        """Feeds one token id per sequence and returns outputs ``[sequences, readout]``."""
+        if self._input_size is not None:
+            raise ValueError("continuous-input sequence model requires step_features / run_features")
         tokens = np.asarray(tokens, dtype=np.float32).reshape(self.sequences, 1)
         logits = instruction_model_inference(self.model, [tokens], self.state, self._arrays)[-1]
         self.state["position"] += 1
         return logits
 
     def run(self, tokens):
-        """Logits ``[sequences, time, vocabulary]`` for whole token arrays ``[sequences, time]``."""
+        """Outputs ``[sequences, time, readout]`` for token arrays ``[sequences, time]``."""
+        if self._input_size is not None:
+            raise ValueError("continuous-input sequence model requires step_features / run_features")
         tokens = np.asarray(tokens).reshape(self.sequences, -1)
         return np.stack([self.step(tokens[:, t]) for t in range(tokens.shape[1])], 1)
+
+    def step_features(self, features):
+        """Feeds one continuous feature vector per sequence and returns outputs ``[sequences, readout]``."""
+        if self._input_size is None:
+            raise ValueError("token-input sequence model requires step / run, not step_features")
+        arr = np.asarray(features, dtype=np.float32)
+        if arr.ndim == 1 and self.sequences == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape != (self.sequences, self._input_size):
+            raise ValueError(f"expected features shape ({self.sequences}, {self._input_size}), got {arr.shape}")
+        out = instruction_model_inference(self.model, [arr], self.state, self._arrays)[-1]
+        self.state["position"] += 1
+        return out
+
+    def run_features(self, features):
+        """Outputs ``[sequences, time, readout]`` for feature arrays ``[sequences, time, input_size]``."""
+        if self._input_size is None:
+            raise ValueError("token-input sequence model requires step / run, not run_features")
+        arr = np.asarray(features, dtype=np.float32)
+        if arr.ndim == 2 and self.sequences == 1:
+            arr = arr[None]
+        if arr.ndim != 3 or arr.shape[0] != self.sequences or arr.shape[2] != self._input_size:
+            raise ValueError(
+                f"expected features shape ({self.sequences}, time, {self._input_size}), got {arr.shape}"
+            )
+        if arr.shape[1] == 0:
+            return np.zeros((self.sequences, 0, self.model["buffer_sizes"][-1]), dtype=np.float32)
+        return np.stack([self.step_features(arr[:, t]) for t in range(arr.shape[1])], 1)
 
 
 def add_validation_sequences(model, sequences):
@@ -58,8 +91,20 @@ def add_validation_sequences(model, sequences):
     return model
 
 
+def add_validation_feature_sequences(model, sequences):
+    """Stores continuous feature sequences with reference outputs, for runtimes to replay on load."""
+    model["validation_feature_sequences"] = [
+        dict(
+            features=np.asarray(seq, dtype=np.float32).tolist(),
+            outputs=SequenceSession(model).run_features(seq)[0].tolist(),
+        )
+        for seq in sequences
+    ]
+    return model
+
+
 def validate_sequence_model(model, atol=1e-4):
-    """Replays ``validation_sequences``; returns the largest logit error or raises on a mismatch."""
+    """Replays validation sequences; returns the largest output error or raises on a mismatch."""
     worst = 0.0
     for case in model.get("validation_sequences", []):
         expected = np.asarray(case["logits"], dtype=np.float32)
@@ -67,4 +112,10 @@ def validate_sequence_model(model, atol=1e-4):
         worst = max(worst, float(np.abs(actual - expected).max()))
         if worst > atol or (actual.argmax(-1) != expected.argmax(-1)).any():
             raise AssertionError(f"sequence model differs from its validation logits (max error {worst})")
+    for case in model.get("validation_feature_sequences", []):
+        expected = np.asarray(case["outputs"], dtype=np.float32)
+        actual = SequenceSession(model).run_features(case["features"])[0]
+        worst = max(worst, float(np.abs(actual - expected).max()))
+        if worst > atol:
+            raise AssertionError(f"sequence model differs from its validation feature outputs (max error {worst})")
     return worst

@@ -117,9 +117,32 @@ class Transformer(tf.Module):
             x = x + tf.gather(p["ordinal"], ordinal, batch_dims=1) + tf.gather(p["index"], index, batch_dims=1)
         return self._layers(tf.reshape(x, (k, -1, c.width)), k, b, tokens.shape[-1])[:, :, :t]
 
+    def forward_features(self, features):
+        """Project continuous features ``[members, batch, time, vocab_size]`` through embedding and causal stack."""
+        c, p = self.config, self._parameters
+        if c.features is not None:
+            raise ValueError("dense features require a model without token segment features")
+        features = tf.convert_to_tensor(features)
+        if features.shape.rank != 4 or features.shape[0] != self.members or features.shape[-1] != c.vocab_size:
+            raise ValueError("expected features[members, batch, time, vocab_size]")
+        if not features.dtype.is_floating:
+            raise ValueError("dense features must be floating point")
+        k, b, t, channels = features.shape
+        if not 1 <= t <= c.max_positions:
+            raise ValueError("feature sequence length outside configured positions")
+        pad_t = -t % ALIGN
+        if pad_t:
+            features = tf.pad(features, ((0, 0), (0, 0), (0, pad_t), (0, 0)))
+        flat = tf.reshape(tf.cast(features, tf.float32), (k, b * (t + pad_t), channels))
+        x = tf.cast(self._dense(flat, p["embedding"]), tf.float32)
+        return self._layers(x, k, b, t + pad_t)[:, :, :t]
+
     def _layers(self, x, k, b, t):
         c, p = self.config, self._parameters
-        mask = tf.constant(np.triu(np.full((t, t), -np.inf, dtype=np.float32), 1))
+        idx = np.arange(t)
+        diff = idx[:, None] - idx[None, :]
+        allowed = (diff >= 0) if c.attention_window is None else ((diff >= 0) & (diff < c.attention_window))
+        mask = tf.constant(np.where(allowed, 0.0, -np.inf).astype(np.float32))
         source = x
         for step in range(c.loops):
             if step and c.inject:

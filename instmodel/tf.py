@@ -65,11 +65,13 @@ class OneHotDenseEncoder(tf.keras.layers.Layer):
         self.dense = layers.Dense(output_dim, use_bias=False, dtype=tf.float32)
 
     def call(self, raw_ids):
-        int_ids = tf.reshape(tf.cast(tf.math.round(raw_ids), self.key_dtype), [-1])
+        rounded = tf.math.round(raw_ids)
+        valid = tf.math.is_finite(rounded) & (rounded >= -2147483648.0) & (rounded < 2147483648.0)
+        int_ids = tf.cast(tf.where(valid, rounded, tf.zeros_like(rounded)), self.key_dtype)
         bucket_idx = tf.fill(tf.shape(int_ids), tf.constant(self.oov_bucket, dtype=self.key_dtype))
         for id_, bucket in self._id_to_bucket.items():
             bucket_idx = tf.where(
-                tf.equal(int_ids, tf.constant(id_, dtype=self.key_dtype)),
+                valid & tf.equal(int_ids, tf.constant(id_, dtype=self.key_dtype)),
                 tf.constant(bucket, dtype=self.key_dtype),
                 bucket_idx,
             )
@@ -110,9 +112,9 @@ class MultiOneHotDenseEncoder(tf.keras.layers.Layer):
         if len(inputs) != 1:
             raise ValueError("Dense expects exactly one input in the list.")
         x = inputs[0]
-        keep = [i for i in range(int(x.shape[1])) if i not in self.feature_indexes]
-        encoded = [enc(x[:, i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
-        return tf.concat([tf.gather(x, keep, axis=1)] + encoded, axis=-1)
+        keep = [i for i in range(int(x.shape[-1])) if i not in self.feature_indexes]
+        encoded = [enc(x[..., i]) for i, enc in zip(self.feature_indexes, self.singleIdEncoders)]
+        return tf.concat([tf.gather(x, keep, axis=-1)] + encoded, axis=-1)
 
 
 class DataBuffer(_core.DataBuffer):
@@ -187,7 +189,7 @@ class Dense(_core.Dense, ComputationOp):
 class CopyMaskedComputation(_core.CopyMaskedComputation, ComputationOp):
     def _build(self, inputs):
         idx = tf.constant(self.indexes, dtype=tf.int32)
-        gathered = layers.Lambda(lambda x: tf.gather(x, indices=idx, axis=1))(inputs[0].tensor)
+        gathered = layers.Lambda(lambda x: tf.gather(x, indices=idx, axis=-1))(inputs[0].tensor)
         return DataBuffer(gathered, op=self, inputs=inputs)
 
 
@@ -228,6 +230,35 @@ class SingleIdEmbeddings(_core.SingleIdEmbeddings, ComputationOp):
         self.layer = self.keras_layer = OneHotDenseEncoder(
             train_ids=train_ids, output_dim=output_dim, default_id=self.default_id
         )
+
+    def _build(self, inputs):
+        idx = self.internal_input_index
+        col = layers.Lambda(lambda x: x[..., idx])(inputs[0].tensor)
+        return DataBuffer(self.layer(col), op=self, inputs=inputs)
+
+
+class LayerNorm(_core.LayerNorm, ComputationOp):
+    def __init__(self, epsilon=1e-5, name=None):
+        super().__init__(epsilon, name)
+        self.keras_layer = layers.LayerNormalization(axis=-1, epsilon=self.epsilon, name=name)
+
+    def _ln_params(self):
+        gamma, beta = self.keras_layer.get_weights()
+        return np.asarray(gamma, dtype=np.float32), np.asarray(beta, dtype=np.float32)
+
+
+class Embedding(_core.Embedding, ComputationOp):
+    def __init__(self, num_embeddings: int, dim: int, internal_input_index: int = 0, name: Optional[str] = None):
+        super().__init__(num_embeddings, dim, internal_input_index, name)
+        self.keras_layer = layers.Embedding(self.num_embeddings, self.dim, name=name)
+
+    def _build(self, inputs):
+        idx = self.internal_input_index
+        ids = layers.Lambda(lambda x: tf.cast(tf.math.round(x[..., idx]), tf.int32))(inputs[0].tensor)
+        return DataBuffer(self.keras_layer(ids), op=self, inputs=inputs)
+
+    def _linear_params(self):
+        return self.keras_layer.get_weights()[0], None
 
 
 class NormalizationComputation(_core.NormalizationComputation, ComputationOp):
@@ -345,7 +376,9 @@ class AddHeads(_core.AddHeads, _TfHeads):
 class ModelGraph(_core.ModelGraph, ComputationOp):
     """Graph from input buffers to an output buffer; trains as a Keras Model and exports instructions."""
 
-    def __init__(self, input_buffers, output_buffer: DataBuffer, name=None):
+    _concatenate = Concatenate
+
+    def __init__(self, input_buffers, output_buffer, name=None):
         super().__init__(input_buffers, output_buffer)
         self._keras_model = Model(
             inputs=[buf.tensor for buf in self.input_buffers],

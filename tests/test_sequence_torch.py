@@ -241,3 +241,46 @@ def test_schedule_endpoints():
     assert st.schedule(0.03, 1.0) == pytest.approx(1.0)
     assert st.schedule(1, 1.0) == pytest.approx(0.02)
     assert st.schedule(0.5, 2.0, warmup=0.0, floor=0.0) == pytest.approx(1.0)
+
+
+def test_continuous_input_output_size_and_window_parity_torch():
+    rng = np.random.default_rng(51)
+    # 1. Continuous input + untied custom output_size + sliding window.
+    cfg = sequence.TransformerConfig(
+        vocab_size=11,
+        width=8,
+        heads=2,
+        kv_heads=1,
+        layers=2,
+        tied=False,
+        output_size=5,
+        max_positions=24,
+        attention_window=4,
+    )
+    params = randomized(cfg, seed=11)
+    model = st.Transformer(cfg, members=2, bf16=False)
+    model.load_parameters(params, member=0)
+    model.load_parameters(randomized(cfg, seed=12), member=1)
+
+    feats_np = rng.standard_normal((2, 3, 12, 11)).astype(np.float32)
+    feats = torch.tensor(feats_np, requires_grad=True)
+    out = model.forward_features(feats)
+    assert out.shape == (2, 3, 12, 5)
+    out.square().mean().backward()
+    assert torch.isfinite(feats.grad).all() and feats.grad.abs().sum() > 0
+
+    exported = sequence.export_step_model(cfg, model.member_parameters(0), continuous_input=True, rolling=True)
+    stepped = sequence.SequenceSession(exported, sequences=3).run_features(feats_np[0])
+    np.testing.assert_allclose(out[0].detach().numpy(), stepped, atol=2e-5)
+
+    # 2. One-hot forward_features matches discrete forward on a tied model with window.
+    cfg_tied = sequence.TransformerConfig(vocab_size=7, width=8, heads=2, layers=1, attention_window=3, max_positions=16)
+    m_tied = st.Transformer(cfg_tied, members=2, bf16=False).load_parameters(randomized(cfg_tied, seed=13))
+    toks = torch.as_tensor(rng.integers(0, 7, (2, 2, 10))).long()
+    one_hot = torch.nn.functional.one_hot(toks, 7).float()
+    with torch.no_grad():
+        torch.testing.assert_close(m_tied.forward_features(one_hot), m_tied(toks), atol=2e-5, rtol=1e-5)
+        stepped_t = sequence.SequenceSession(
+            sequence.export_step_model(cfg_tied, m_tied.member_parameters(0)), sequences=2
+        ).run(toks[0].numpy())
+        np.testing.assert_allclose(m_tied(toks)[0].numpy(), stepped_t, atol=2e-5)

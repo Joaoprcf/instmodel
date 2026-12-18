@@ -6,6 +6,34 @@ import numpy as np
 from scipy.special import erf
 
 
+_I32_MIN_F32 = -2147483648.0
+_I32_MAX_EXCL_F32 = 2147483648.0
+
+
+def parse_feature_size(features):
+    """Total width of a feature list where ``name`` has width 1 and ``name[n]`` has width n."""
+    total = 0
+    for feature in features:
+        if not isinstance(feature, str):
+            raise ValueError(f"Feature name must be a string, got {feature!r}.")
+        open_idx = feature.find("[")
+        if open_idx == -1:
+            if "]" in feature:
+                raise ValueError(f"Invalid feature format: {feature!r}.")
+            total += 1
+        else:
+            if open_idx == 0 or not feature.endswith("]") or "]" in feature[:open_idx]:
+                raise ValueError(f"Invalid feature format: {feature!r}.")
+            inner = feature[open_idx + 1 : -1]
+            if not inner or not inner.isascii() or not inner.isdigit():
+                raise ValueError(f"Invalid feature format: {feature!r}.")
+            count = int(inner)
+            if count <= 0:
+                raise ValueError(f"Invalid feature format: {feature!r}.")
+            total += count
+    return total
+
+
 def load_model_from_label(model_location):
     if not os.path.exists(model_location):
         raise ValueError(f"Model not found at {model_location}")
@@ -15,7 +43,21 @@ def load_model_from_label(model_location):
 
 def generate_features(model_label, dataset, output_features):
     model_json = load_model_from_label(model_label)
-    return generate_features_IO(model_label, dataset, model_json["features"], output_features)
+    features = model_json.get("features")
+    if not features:
+        raise ValueError(
+            "Model JSON has missing or empty 'features'; pass explicit input_features via generate_features_IO."
+        )
+    return generate_features_IO(model_label, dataset, features, output_features)
+
+
+def output_slice(model, output, name):
+    """Slices named head ``name`` from a model output array using ``model['output_slices']``."""
+    slices = model.get("output_slices")
+    if not slices or name not in slices:
+        raise KeyError(f"Unknown output slice {name!r}")
+    offset, length = slices[name]
+    return output[..., offset : offset + length]
 
 
 def generate_features_IO(model_label, dataset, input_features, output_features):
@@ -71,10 +113,12 @@ def apply_activation(instruction, buffers, output_index):
     fn = _ACTIVATIONS.get(act)
     if fn is None:
         raise ValueError(f"Unexpected activation: {act}")
-    buffers[output_index] = fn(buffers[output_index])
+    buffers[output_index] = np.asarray(fn(buffers[output_index]), dtype=np.float32)
 
 
 def _check_index(value, count, what):
+    if isinstance(value, bool):
+        raise ValueError(f"{what} index must be an integer, got {value!r}")
     try:
         index = operator.index(value)
     except TypeError:
@@ -127,6 +171,11 @@ def _validate_references(model):
             _check_span(
                 instr["internal_output_index"], instr["size"], sizes[instr["output"]], "MAP_TRANSFORM"
             )
+            if len(instr["default"]) != instr["size"]:
+                raise ValueError("MAP_TRANSFORM default length differs from size")
+            for k, v in model["maps"][instr["map"]].items():
+                if len(v) != instr["size"]:
+                    raise ValueError(f"MAP_TRANSFORM entry {k!r} length differs from size")
         elif instr["type"] == "EMBEDDING":
             _check_index(instr.get("internal_input_index", 0), sizes[instr["input"]], "EMBEDDING column")
         elif instr["type"] == "SEGMENT_FEATURES":
@@ -139,6 +188,23 @@ def _validate_references(model):
                 raise ValueError("CAUSAL_ATTENTION heads differ from its key/value slot")
             if sizes[instr["input"]] != (heads + 2 * shared) * head or sizes[instr["output"]] != heads * head:
                 raise ValueError("CAUSAL_ATTENTION buffers do not match its heads and head_dim")
+            if "window" in instr:
+                window = instr["window"]
+                if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= model["sequence"]["max_positions"]:
+                    raise ValueError("CAUSAL_ATTENTION window must be an integer in [1, max_positions]")
+    if "output_slices" in model:
+        out_size = sizes[-1]
+        for name, span in model["output_slices"].items():
+            if not isinstance(span, (list, tuple)) or len(span) != 2:
+                raise ValueError(f"output_slices[{name!r}] must be [offset, length]")
+            offset, length = span
+            if isinstance(length, bool) or not isinstance(length, int) or length < 1:
+                raise ValueError(f"output_slices[{name!r}] length must be a positive integer")
+            _check_span(offset, length, out_size, f"output_slices[{name!r}]")
+    if "feature_size" in model and model.get("features"):
+        parsed = parse_feature_size(model["features"])
+        if parsed != model["feature_size"]:
+            raise ValueError(f"features declare width {parsed}, expected feature_size {model['feature_size']}")
 
 
 def _segment_features(instruction, tokens, scanner):
@@ -153,17 +219,30 @@ def _segment_features(instruction, tokens, scanner):
     return np.minimum(np.stack((scanner["ordinal"], scanner["index"]), -1), limit).astype(np.float32)
 
 
-def _causal_attention(instruction, x, slot, position):
-    """Appends this token's keys and values to ``slot`` and attends over the cached prefix."""
+def _causal_attention(instruction, x, slot, position, rolling=False):
+    """Appends this token's keys and values to ``slot`` and attends over the cached prefix or window."""
     heads, shared = instruction["heads"], instruction["kv_heads"]
     head = x.shape[1] // (heads + 2 * shared)
     rows = x.shape[0]
-    if position >= slot["keys"].shape[1]:
-        raise ValueError("sequence exceeds the model's max_positions")
+    capacity = slot["keys"].shape[1]
+    window = instruction.get("window")
     query = x[:, : heads * head].reshape(rows, shared, heads // shared, head)
-    slot["keys"][:, position] = x[:, heads * head : (heads + shared) * head].reshape(rows, shared, head)
-    slot["values"][:, position] = x[:, (heads + shared) * head :].reshape(rows, shared, head)
-    keys, values = slot["keys"][:, : position + 1], slot["values"][:, : position + 1]
+    k_new = x[:, heads * head : (heads + shared) * head].reshape(rows, shared, head)
+    v_new = x[:, (heads + shared) * head :].reshape(rows, shared, head)
+    if rolling:
+        write_idx = position % capacity
+        slot["keys"][:, write_idx] = k_new
+        slot["values"][:, write_idx] = v_new
+        count = min(position + 1, capacity if window is None else window)
+        positions = np.arange(position - count + 1, position + 1) % capacity
+        keys, values = slot["keys"][:, positions], slot["values"][:, positions]
+    else:
+        if position >= capacity:
+            raise ValueError("sequence exceeds the model's max_positions")
+        slot["keys"][:, position] = k_new
+        slot["values"][:, position] = v_new
+        start = 0 if window is None else max(0, position + 1 - window)
+        keys, values = slot["keys"][:, start : position + 1], slot["values"][:, start : position + 1]
     # Query head h reads key/value head h // (heads // kv_heads).
     scores = np.einsum("rgqd,rtgd->rgqt", query, keys) * np.float32(head ** -0.5)
     scores = np.exp(scores - scores.max(-1, keepdims=True))
@@ -200,13 +279,14 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
 
     if isinstance(input_data, list):
         for i, data in enumerate(input_data):
-            buffers[i] = data.copy()
+            buffers[i] = np.array(data, dtype=np.float32, copy=True)
             if buffers[i].shape[1] != buffer_sizes[i]:
                 raise ValueError(
                     f"Input data shape does not match the expected shape. Expected {buffer_sizes[i]} but got {buffers[i].shape[1]}"
                 )
     else:
-        total_features = input_data.shape[1]
+        input_arr = np.asarray(input_data, dtype=np.float32)
+        total_features = input_arr.shape[1]
         accumulated_capacities = []
         accumulated = 0
         for size in buffer_sizes:
@@ -220,9 +300,10 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
             )
         start = 0
         for i, size in enumerate(buffer_sizes[: len(accumulated_capacities)]):
-            buffers[i] = input_data[:, start : start + size].copy()
+            buffers[i] = input_arr[:, start : start + size].copy()
             start += size
 
+    rolling = bool(model.get("sequence", {}).get("rolling", False))
     for instruction in model["instructions"]:
         kind = instruction["type"]
         src = instruction["input"]
@@ -249,10 +330,10 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
             continue
         if kind == "EMBEDDING":
             table = weights[instruction["weights"]]
-            ids = np.rint(buffers[src][:, instruction.get("internal_input_index", 0)]).astype(np.int64)
-            if ids.min() < 0 or ids.max() >= len(table):
+            rounded = np.rint(buffers[src][:, instruction.get("internal_input_index", 0)])
+            if not np.isfinite(rounded).all() or (rounded < 0).any() or (rounded >= len(table)).any():
                 raise ValueError(f"EMBEDDING id outside [0, {len(table)})")
-            buffers[instruction["output"]] = table[ids]
+            buffers[instruction["output"]] = table[rounded.astype(np.int64)]
             continue
         if kind == "LAYER_NORM":
             x = buffers[src]
@@ -273,7 +354,7 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
                 )
             else:
                 buffers[instruction["output"]] = _causal_attention(
-                    instruction, buffers[src], state["kv"][instruction["slot"]], state["position"]
+                    instruction, buffers[src], state["kv"][instruction["slot"]], state["position"], rolling=rolling
                 )
             continue
 
@@ -293,17 +374,21 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
             col = instruction["internal_input_index"]
             start = instruction["internal_output_index"]
             out = _output_buffer(buffers, buffer_sizes, instruction["output"], x.shape[0])
-            out[:, start : start + size] = np.array(
-                [np.array(map_data.get(i.item(), default)) for i in x[:, col]]
-            ).reshape(-1, size)
+            rows = []
+            for r in np.rint(x[:, col]).tolist():
+                if np.isfinite(r) and _I32_MIN_F32 <= r < _I32_MAX_EXCL_F32:
+                    rows.append(map_data.get(int(r), default))
+                else:
+                    rows.append(default)
+            out[:, start : start + size] = np.asarray(rows, dtype=np.float32).reshape(-1, size)
         elif kind == "DOT":
             w = instruction["weights"]
-            buffers[instruction["output"]] = x @ weights[w].T + bias[w]
+            buffers[instruction["output"]] = np.asarray(x @ weights[w].T + bias[w], dtype=np.float32)
             apply_activation(instruction, buffers, instruction["output"])
         elif kind == "ATTENTION":
             w = instruction["weights"]
             scores = buffers[instruction["key"]] @ weights[w].T + bias[w]
-            buffers[instruction["output"]] = _softmax(scores) * x
+            buffers[instruction["output"]] = np.asarray(_softmax(scores) * x, dtype=np.float32)
         elif kind == "ADD_ELEMENTWISE":
             buffers[src] = x + parameters[instruction["parameters"]]
         elif kind == "MUL_ELEMENTWISE":
@@ -348,9 +433,9 @@ def concatenate_instruction_models(models, start_from_first=False):
         new_model = models[0]
         offset = len(new_model["buffer_sizes"]) - 1
         new_model["buffer_sizes"] = concatenated_buffer_sizes
+        new_model.pop("output_slices", None)
     else:
         new_model = {
-            "features": models[0]["features"],
             "buffer_sizes": concatenated_buffer_sizes,
             "instructions": [],
             "weights": [],
@@ -358,6 +443,10 @@ def concatenate_instruction_models(models, start_from_first=False):
             "parameters": [],
             "maps": [],
         }
+        if "features" in models[0]:
+            new_model["features"] = list(models[0]["features"])
+        if "feature_size" in models[0]:
+            new_model["feature_size"] = models[0]["feature_size"]
         offset = 0
 
     for model in models[int(start_from_first) :]:
@@ -387,6 +476,8 @@ def concatenate_instruction_models(models, start_from_first=False):
         for key in ("weights", "bias", "parameters", "maps"):
             new_model[key] += model[key]
         offset += len(model["buffer_sizes"]) - 1
+    if "output_slices" in models[-1]:
+        new_model["output_slices"] = {k: list(v) for k, v in models[-1]["output_slices"].items()}
     return new_model
 
 
@@ -431,6 +522,7 @@ def create_instructions_model_from_transformation_list(features, transformation_
 
     return {
         "features": features,
+        "feature_size": len(features),
         "buffer_sizes": [len(features), new_size],
         "instructions": instructions,
         "weights": [],
@@ -438,3 +530,6 @@ def create_instructions_model_from_transformation_list(features, transformation_
         "parameters": [],
         "maps": maps,
     }, new_features
+
+
+from .bundle import BUNDLE_FORMAT, load_bundle, save_bundle  # noqa: E402, F401
