@@ -3,7 +3,9 @@ import operator
 import os
 
 import numpy as np
-from scipy.special import erf
+from scipy.special import erf, expit
+
+from .bundle import BUNDLE_FORMAT, load_bundle, save_bundle  # noqa: F401
 
 
 _I32_MIN_F32 = -2147483648.0
@@ -12,6 +14,8 @@ _I32_MAX_EXCL_F32 = 2147483648.0
 
 def parse_feature_size(features):
     """Total width of a feature list where ``name`` has width 1 and ``name[n]`` has width n."""
+    if isinstance(features, str):
+        raise ValueError("Expected a sequence of feature names, got a single string.")
     total = 0
     for feature in features:
         if not isinstance(feature, str):
@@ -56,7 +60,7 @@ def output_slice(model, output, name):
     slices = model.get("output_slices")
     if not slices or name not in slices:
         raise KeyError(f"Unknown output slice {name!r}")
-    offset, length = slices[name]
+    offset, length = _output_span(name, slices[name], output.shape[-1])
     return output[..., offset : offset + length]
 
 
@@ -85,21 +89,24 @@ def _log_positive(x, log):
 # Same switch points as TensorFlow's float32 softplus: log(eps) + 2.
 _SOFTPLUS_THRESHOLD = np.float32(np.log(np.finfo(np.float32).eps) + 2)
 
+
+def _softplus(x):
+    # np.where evaluates both branches. Keep unused exponentials in float32 range.
+    exp = np.exp(np.minimum(x, -_SOFTPLUS_THRESHOLD))
+    return np.where(x > -_SOFTPLUS_THRESHOLD, x, np.where(x < _SOFTPLUS_THRESHOLD, exp, np.log1p(exp)))
+
+
 _ACTIVATIONS = {
     "RELU": lambda x: np.maximum(0, x),
-    "SIGMOID": lambda x: np.where(x >= 0, 1 / (1 + np.exp(-x)), np.exp(x) / (1 + np.exp(x))),
+    "SIGMOID": expit,
     "SOFTMAX": _softmax,
     "TANH": np.tanh,
-    "SQRT": lambda x: np.where(x > 0, np.sqrt(x), 0),
+    "SQRT": lambda x: np.sqrt(np.where(x > 0, x, 0)),
     "LOG": lambda x: _log_positive(x, np.log),
     "LOG10": lambda x: _log_positive(x, np.log10),
     "INVERSE": lambda x: 1 - x,
     "GELU": lambda x: x * 0.5 * (1 + erf(x / np.sqrt(2))),
-    "SOFTPLUS": lambda x: np.where(
-        x > -_SOFTPLUS_THRESHOLD,
-        x,
-        np.where(x < _SOFTPLUS_THRESHOLD, np.exp(x), np.log1p(np.exp(x))),
-    ),
+    "SOFTPLUS": _softplus,
     "EXP": lambda x: np.exp(np.clip(x, -88, 88)),  # stays finite in float32
     "SIGN": np.sign,
 }
@@ -134,10 +141,64 @@ def _check_span(start, length, capacity, what):
         raise ValueError(f"{what} writes columns [{start}, {start + length}) past buffer size {capacity}")
 
 
+def _output_span(name, span, width):
+    if not isinstance(name, str) or not name:
+        raise ValueError("output_slices keys must be non-empty strings")
+    if not isinstance(span, (list, tuple)) or len(span) != 2:
+        raise ValueError(f"output_slices[{name!r}] must be [offset, length]")
+    offset, length = span
+    if isinstance(length, bool) or not isinstance(length, int) or length < 1:
+        raise ValueError(f"output_slices[{name!r}] length must be a positive integer")
+    _check_span(offset, length, width, f"output_slices[{name!r}]")
+    return offset, length
+
+
+def _input_count(sizes, width):
+    """Return the number of whole leading buffers occupied by the input."""
+    accumulated, capacities = 0, []
+    for size in sizes:
+        accumulated += size
+        capacities.append(accumulated)
+        if accumulated == width:
+            return len(capacities)
+        if accumulated > width:
+            break
+    raise ValueError(f"Invalid input feature size: expected one of the cumulative capacities {capacities} but got {width}")
+
+
 def _validate_references(model):
     """Rejects out-of-range or negative references, which NumPy would otherwise wrap or misread."""
     sizes = model["buffer_sizes"]
     n_buffers = len(sizes)
+    if not sizes:
+        raise ValueError("buffer_sizes must not be empty")
+    if len(model["weights"]) != len(model["bias"]):
+        raise ValueError("Each weight matrix requires a corresponding bias vector")
+    if "feature_size" in model:
+        width = model["feature_size"]
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError("feature_size must be a positive integer")
+        _input_count(sizes, width)
+        if model.get("features"):
+            parsed = parse_feature_size(model["features"])
+            if parsed != width:
+                raise ValueError(f"features declare width {parsed}, expected feature_size {width}")
+    if "sequence" in model:
+        info = model["sequence"]
+        capacity = info["max_positions"]
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("sequence max_positions must be a positive integer")
+        if not isinstance(info.get("rolling", False), bool):
+            raise ValueError("sequence rolling must be a boolean")
+        if "input_size" in info:
+            width = info["input_size"]
+            if (isinstance(width, bool) or not isinstance(width, int) or width < 1
+                    or width != sizes[0] or width != model.get("feature_size", width)):
+                raise ValueError("sequence input_size must match the first buffer and feature_size")
+        if "output_names" in info:
+            names = info["output_names"]
+            if not isinstance(names, list) or len(names) != sizes[-1] or not all(isinstance(n, str) for n in names):
+                raise ValueError("sequence output_names must contain one string per output")
     counts = {
         "weights": len(model["weights"]),
         "parameters": len(model["parameters"]),
@@ -150,6 +211,8 @@ def _validate_references(model):
         "scanner": model.get("sequence", {}).get("scanners", 0),
     }
     for instr in model["instructions"]:
+        if instr.get("activation") is not None and instr["activation"] not in _ACTIVATIONS:
+            raise ValueError(f"Unexpected activation: {instr['activation']}")
         inputs = instr.get("input")
         for value in inputs if isinstance(inputs, list) else [inputs]:
             _check_index(value, n_buffers, "buffer")
@@ -168,6 +231,8 @@ def _validate_references(model):
             _check_span(instr["internal_index"], sizes[instr["input"]], sizes[instr["output"]], "COPY")
         elif instr["type"] == "MAP_TRANSFORM":
             _check_index(instr["internal_input_index"], sizes[instr["input"]], "MAP_TRANSFORM column")
+            if isinstance(instr["size"], bool) or not isinstance(instr["size"], int) or instr["size"] < 1:
+                raise ValueError("MAP_TRANSFORM size must be a positive integer")
             _check_span(
                 instr["internal_output_index"], instr["size"], sizes[instr["output"]], "MAP_TRANSFORM"
             )
@@ -192,19 +257,16 @@ def _validate_references(model):
                 window = instr["window"]
                 if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= model["sequence"]["max_positions"]:
                     raise ValueError("CAUSAL_ATTENTION window must be an integer in [1, max_positions]")
+        elif instr["type"] not in _BUFFER_REDUCERS and instr["type"] not in _HEAD_COMBINERS and instr["type"] not in (
+            "DOT", "ATTENTION", "ACTIVATION", "REDUCE_SUM", "LAYER_NORM",
+            "ADD_ELEMENTWISE", "MUL_ELEMENTWISE", "CLIP_ELEMENTWISE",
+        ):
+            raise ValueError(f"Unknown instruction type: {instr['type']}")
     if "output_slices" in model:
-        out_size = sizes[-1]
+        if not isinstance(model["output_slices"], dict):
+            raise ValueError("output_slices must be a mapping")
         for name, span in model["output_slices"].items():
-            if not isinstance(span, (list, tuple)) or len(span) != 2:
-                raise ValueError(f"output_slices[{name!r}] must be [offset, length]")
-            offset, length = span
-            if isinstance(length, bool) or not isinstance(length, int) or length < 1:
-                raise ValueError(f"output_slices[{name!r}] length must be a positive integer")
-            _check_span(offset, length, out_size, f"output_slices[{name!r}]")
-    if "feature_size" in model and model.get("features"):
-        parsed = parse_feature_size(model["features"])
-        if parsed != model["feature_size"]:
-            raise ValueError(f"features declare width {parsed}, expected feature_size {model['feature_size']}")
+            _output_span(name, span, sizes[-1])
 
 
 def _segment_features(instruction, tokens, scanner):
@@ -278,31 +340,31 @@ def instruction_model_inference(model, input_data, state=None, arrays=None):
     buffers = [None] * len(buffer_sizes)
 
     if isinstance(input_data, list):
+        if not 1 <= len(input_data) <= len(buffer_sizes):
+            raise ValueError("Expected one array per input buffer")
+        total_features = 0
         for i, data in enumerate(input_data):
             buffers[i] = np.array(data, dtype=np.float32, copy=True)
+            if buffers[i].ndim != 2 or buffers[i].shape[0] != buffers[0].shape[0]:
+                raise ValueError("Input buffers must be 2D arrays with the same number of rows")
             if buffers[i].shape[1] != buffer_sizes[i]:
                 raise ValueError(
                     f"Input data shape does not match the expected shape. Expected {buffer_sizes[i]} but got {buffers[i].shape[1]}"
                 )
+            total_features += buffers[i].shape[1]
     else:
         input_arr = np.asarray(input_data, dtype=np.float32)
+        if input_arr.ndim != 2:
+            raise ValueError("Expected a 2D input array")
         total_features = input_arr.shape[1]
-        accumulated_capacities = []
-        accumulated = 0
-        for size in buffer_sizes:
-            accumulated += size
-            accumulated_capacities.append(accumulated)
-            if accumulated >= total_features:
-                break
-        if not accumulated_capacities or accumulated != total_features:
-            raise ValueError(
-                f"Invalid input feature size: expected one of the cumulative capacities {accumulated_capacities} but got {total_features}"
-            )
+        count = _input_count(buffer_sizes, total_features)
         start = 0
-        for i, size in enumerate(buffer_sizes[: len(accumulated_capacities)]):
+        for i, size in enumerate(buffer_sizes[:count]):
             buffers[i] = input_arr[:, start : start + size].copy()
             start += size
 
+    if "feature_size" in model and total_features != model["feature_size"]:
+        raise ValueError(f"Expected feature_size {model['feature_size']}, got {total_features}")
     rolling = bool(model.get("sequence", {}).get("rolling", False))
     for instruction in model["instructions"]:
         kind = instruction["type"]
@@ -410,6 +472,8 @@ def validate_instruction_model(model):
     """Raises AssertionError unless inference on validation_data matches expected_outputs (atol 1e-6)."""
     expected = np.array(model["validation_data"]["expected_outputs"])
     actual = instruction_model_inference(model, np.array(model["validation_data"]["inputs"]))[-1]
+    if expected.shape != actual.shape:
+        raise AssertionError(f"Expected validation output shape {expected.shape}, got {actual.shape}")
     if not np.allclose(expected, actual, atol=1e-6):
         print("output_data_all shape:", expected.shape)
         print("output_inference shape:", actual.shape)
@@ -421,19 +485,27 @@ def validate_instruction_model(model):
 
 def concatenate_instruction_models(models, start_from_first=False):
     """Chains models: each model's first buffer is the previous model's last buffer."""
+    if not models:
+        raise ValueError("Expected at least one model")
     if any("sequence" in model for model in models):
         raise ValueError("sequence models carry state and cannot be concatenated")
     concatenated_buffer_sizes = models[0]["buffer_sizes"][:]
     for model in models[1:]:
+        if model.get("feature_size", model["buffer_sizes"][0]) != model["buffer_sizes"][0]:
+            raise ValueError("Only the first model in a chain can have multiple input buffers")
         if concatenated_buffer_sizes[-1] != model["buffer_sizes"][0]:
             raise AssertionError("Last buffer of a model must match the first buffer of the next.")
         concatenated_buffer_sizes += model["buffer_sizes"][1:]
 
     if start_from_first:
         new_model = models[0]
+        if len(models) == 1:
+            return new_model
         offset = len(new_model["buffer_sizes"]) - 1
         new_model["buffer_sizes"] = concatenated_buffer_sizes
         new_model.pop("output_slices", None)
+        new_model.pop("validation_data", None)
+        new_model.setdefault("maps", [])
     else:
         new_model = {
             "buffer_sizes": concatenated_buffer_sizes,
@@ -443,7 +515,7 @@ def concatenate_instruction_models(models, start_from_first=False):
             "parameters": [],
             "maps": [],
         }
-        if "features" in models[0]:
+        if models[0].get("features"):
             new_model["features"] = list(models[0]["features"])
         if "feature_size" in models[0]:
             new_model["feature_size"] = models[0]["feature_size"]
@@ -473,8 +545,9 @@ def concatenate_instruction_models(models, start_from_first=False):
                 )
             new_model["instructions"].append(new_instruction)
 
-        for key in ("weights", "bias", "parameters", "maps"):
+        for key in ("weights", "bias", "parameters"):
             new_model[key] += model[key]
+        new_model["maps"].extend(model.get("maps", []))
         offset += len(model["buffer_sizes"]) - 1
     if "output_slices" in models[-1]:
         new_model["output_slices"] = {k: list(v) for k, v in models[-1]["output_slices"].items()}
@@ -486,50 +559,58 @@ def create_instructions_model_from_transformation_list(features, transformation_
 
     Returns (instruction model, output feature names).
     """
-    new_size = (
-        len(features)
-        + sum(i["size"] for i in transformation_list if "to" in i)
-        - sum(1 for i in transformation_list if "delete" in i)
-    )
-    transformation_list = sorted(transformation_list, key=lambda x: "delete" in x, reverse=True)
+    # Feature labels can describe multiple adjacent scalar columns (e.g. "vector[3]").
+    offsets, input_size = [], 0
+    for name in features:
+        offsets.append(input_size)
+        input_size += parse_feature_size([name])
+    offsets.append(input_size)
 
     new_features = features.copy()
-    keep_indexes = [*range(len(features))]
+    deleted = set()
     for transformation in transformation_list:
         if "delete" in transformation:
-            new_features.remove(transformation["delete"])
-            keep_indexes.remove(features.index(transformation["delete"]))
-        elif "to" in transformation:
-            new_features.extend(transformation["to"])
+            name = transformation["delete"]
+            new_features.remove(name)
+            idx = features.index(name)
+            deleted.update(range(offsets[idx], offsets[idx + 1]))
 
+    keep_indexes = [i for i in range(input_size) if i not in deleted]
     instructions = [{"type": "COPY_MASKED", "input": 0, "output": 1, "indexes": keep_indexes}]
     maps = []
+    new_size = len(keep_indexes)
     for transformation in transformation_list:
-        if "to" in transformation:
-            instructions.append(
-                {
-                    "type": "MAP_TRANSFORM",
-                    "input": 0,
-                    "output": 1,
-                    "internal_input_index": features.index(transformation["from"]),
-                    "internal_output_index": new_features.index(transformation["to"][0]),
-                    "map": len(maps),
-                    "size": transformation["size"],
-                    "default": transformation["default"],
-                }
-            )
-            maps.append(transformation["map"])
+        if "to" not in transformation:
+            continue
+        idx = features.index(transformation["from"])
+        if offsets[idx + 1] - offsets[idx] != 1:
+            raise ValueError("MAP_TRANSFORM requires a scalar source feature")
+        size = transformation["size"]
+        if parse_feature_size(transformation["to"]) != size:
+            raise ValueError("MAP_TRANSFORM output feature width differs from size")
+        instructions.append(
+            {
+                "type": "MAP_TRANSFORM",
+                "input": 0,
+                "output": 1,
+                "internal_input_index": offsets[idx],
+                "internal_output_index": new_size,
+                "map": len(maps),
+                "size": size,
+                "default": transformation["default"],
+            }
+        )
+        maps.append(transformation["map"])
+        new_features.extend(transformation["to"])
+        new_size += size
 
     return {
         "features": features,
-        "feature_size": len(features),
-        "buffer_sizes": [len(features), new_size],
+        "feature_size": input_size,
+        "buffer_sizes": [input_size, new_size],
         "instructions": instructions,
         "weights": [],
         "bias": [],
         "parameters": [],
         "maps": maps,
     }, new_features
-
-
-from .bundle import BUNDLE_FORMAT, load_bundle, save_bundle  # noqa: E402, F401

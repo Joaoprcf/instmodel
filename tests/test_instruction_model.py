@@ -50,6 +50,9 @@ def test_validate_instruction_model_raises_on_mismatch():
     model["validation_data"]["expected_outputs"] = [[4.0]]
     with pytest.raises(AssertionError):
         validate_instruction_model(model)
+    model["validation_data"]["expected_outputs"] = [[5.0, 5.0]]
+    with pytest.raises(AssertionError, match="shape"):
+        validate_instruction_model(model)
 
 
 @pytest.mark.parametrize(
@@ -283,3 +286,67 @@ def test_output_slice_concatenation_and_model_bundle(tmp_path):
         load_bundle(bad_path)
     with pytest.raises(ValueError, match="Bundle not found"):
         load_bundle(tmp_path / "nope.json")
+
+
+def test_feature_size_prevents_reading_partial_inputs_and_overwriting_internal_buffers():
+    model = dict(DENSE, feature_size=2)
+    for data in (np.ones((2, 4)), [np.ones((2, 2)), np.ones((2, 2))]):
+        with pytest.raises(ValueError, match="feature_size"):
+            instruction_model_inference(model, data)
+    with pytest.raises(ValueError, match="cumulative capacities"):
+        instruction_model_inference(dict(model, feature_size=3), np.ones((2, 2)))
+    with pytest.raises(ValueError, match="same number of rows"):
+        instruction_model_inference(model, [np.ones((2, 2)), np.ones((1, 2))])
+    model = dict(model, buffer_sizes=[1, 1, 1], instructions=[{
+        "type": "COPY", "input": 0, "output": 2, "internal_index": 0,
+    }])
+    for data in (np.ones((2, 1)), [np.ones((2, 1))]):
+        with pytest.raises(ValueError, match="feature_size"):
+            instruction_model_inference(model, data)
+    with pytest.raises(ValueError, match="multiple input"):
+        concatenate_instruction_models([DENSE, model])
+
+
+def test_transformation_list_respects_vector_offsets():
+    mapping = {"from": "id", "to": ["embedding[2]"], "map": {"5": [8., 9.]}, "size": 2, "default": [0., 0.]}
+    model, names = create_instructions_model_from_transformation_list(
+        ["a[2]", "b[2]", "id"], [mapping, {"delete": "id"}, {"delete": "b[2]"}]
+    )
+    assert names == ["a[2]", "embedding[2]"]
+    assert model["feature_size"] == 5 and model["buffer_sizes"] == [5, 4]
+    out = instruction_model_inference(model, np.array([[1., 2., 3., 4., 5.]]))[-1]
+    np.testing.assert_array_equal(out, [[1., 2., 8., 9.]])
+    with pytest.raises(ValueError, match="width"):
+        create_instructions_model_from_transformation_list(["id"], [dict(mapping, size=1)])
+
+
+def test_output_slices_checked_on_use_and_preserved_in_single_model_chain():
+    from instmodel.instruction_model import output_slice
+
+    model = dict(DENSE, output_slices={"value": [0, 1]})
+    single = concatenate_instruction_models([model], start_from_first=True)
+    np.testing.assert_array_equal(output_slice(single, np.ones((3, 1)), "value"), np.ones((3, 1)))
+    with pytest.raises(ValueError, match="past buffer size"):
+        output_slice(dict(model, output_slices={"value": [0, 2]}), np.ones((3, 1)), "value")
+
+
+def test_bundle_rejects_bad_nested_models_and_sequence_metadata(tmp_path):
+    import json
+    from instmodel import load_bundle, save_bundle, sequence
+
+    path = tmp_path / "model.json"
+    with pytest.raises(ValueError, match="broken"):
+        save_bundle(path, {"broken": {}})
+    with pytest.raises(ValueError, match="broken.*bias"):
+        save_bundle(path, {"broken": dict(DENSE, bias=[])})
+    with pytest.raises(ValueError, match="broken.*Unknown instruction"):
+        save_bundle(path, {"broken": dict(DENSE, instructions=[{"type": "UNKNOWN", "input": 0}])})
+    cfg = sequence.TransformerConfig(vocab_size=3, width=4, heads=2, layers=1)
+    model = sequence.export_step_model(cfg, sequence.init_parameters(cfg, seed=3), continuous_input=True)
+    pack = save_bundle(path, {"policy": model})
+    for key, value in [("input_size", 4), ("output_names", ["one"]), ("rolling", "false"), ("max_positions", 0)]:
+        invalid = copy.deepcopy(pack)
+        invalid["models"]["policy"]["sequence"][key] = value
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match=f"policy.*{key}"):
+            load_bundle(path)

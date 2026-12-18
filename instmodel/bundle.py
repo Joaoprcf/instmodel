@@ -1,12 +1,12 @@
 import json
 from pathlib import Path
 
-from .instruction_model import _validate_references
-
 BUNDLE_FORMAT = "instmodel-bundle-v1"
 
 
 def validate_bundle(bundle):
+    from .instruction_model import _validate_references
+
     if not isinstance(bundle, dict):
         raise ValueError("Bundle must be a JSON object.")
     if bundle.get("format") != BUNDLE_FORMAT:
@@ -19,7 +19,10 @@ def validate_bundle(bundle):
             raise ValueError(f"Bundle model name must be a non-empty string, got {name!r}.")
         if not isinstance(model, dict):
             raise ValueError(f"Bundle model {name!r} must be a dict.")
-        _validate_references(model)
+        try:
+            _validate_references(model)
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as exc:
+            raise ValueError(f"Invalid bundle model {name!r}: {exc}") from exc
     metadata = bundle.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("Bundle 'metadata' must be a dict when present.")
@@ -32,7 +35,7 @@ def save_bundle(path, models, metadata=None):
     if metadata is not None:
         bundle["metadata"] = dict(metadata)
     validate_bundle(bundle)
-    Path(path).write_text(json.dumps(bundle))
+    Path(path).write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")
     return bundle
 
 
@@ -41,6 +44,6 @@ def load_bundle(path):
     p = Path(path)
     if not p.exists():
         raise ValueError(f"Bundle not found at {path}")
-    with p.open("r") as f:
+    with p.open("r", encoding="utf-8") as f:
         bundle = json.load(f)
     return validate_bundle(bundle)
