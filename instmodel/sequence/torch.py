@@ -85,12 +85,7 @@ class Transformer(nn.Module):
             return self._layers(x.reshape(k, b * t, -1), k, b, t)
 
     def forward_features(self, features):
-        """Project continuous features through each member's embedding table and causal stack.
-
-        Input and output shapes are [members, batch, time, vocab_size]. Input values
-        may be signed. One-hot features reproduce token lookup on a model without
-        segment features. The output is suitable for a regression objective.
-        """
+        """Project continuous features ``[members, batch, time, vocab_size]`` through embedding and causal stack."""
         c = self.config
         if c.features is not None:
             raise ValueError("dense features require a model without token segment features")

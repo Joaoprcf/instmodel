@@ -61,6 +61,25 @@ print(session.step([3]).argmax(-1))              # -> [4]
 `SegmentFeatures`; `sequence_loss` takes per-position groups, allowed-token masks and soft targets.
 `add_validation_sequences` stores reference logits in the file for other runtimes to replay.
 
+### Continuous inputs and validation in PyTorch
+
+For continuous sequences, use a configuration without token segment features.
+Call `model.forward_features(x)` with floating-point input shaped
+`[members, batch, time, vocab_size]`. Each feature weights one row of the embedding
+table. Values can be signed, and one-hot inputs reproduce token lookup. By default,
+the output has the same shape as the input. You can train with a regression loss on
+CPU or CUDA. The JSON export example above expects discrete token IDs. For continuous
+inference, save the configuration and PyTorch state dict.
+
+`backend.CrossAttentionPool` pools peer values using attention scores.
+Pass `bias` to adjust the scores and a boolean `allowed` mask to exclude peers.
+Queries with no allowed peers receive a zero context vector.
+
+Use `archive = backend.FullScoreArchive()` to keep the parameters with the
+lowest finite validation loss. Call `archive.consider(model, validation_loss, step)`
+before training and after each evaluation on the same full validation set, then
+`archive.restore(model)` to load the selected parameters for inference.
+
 ## License
 
 [MIT](LICENSE)
